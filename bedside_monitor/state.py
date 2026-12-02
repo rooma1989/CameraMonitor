@@ -17,8 +17,11 @@ VIDEO_REASONS = {
     'camera_fault': '摄像头暂不可用，报警仍会显示',
     'listener_failed': '床旁屏视频服务暂不可用，报警仍会显示',
     'grant_failed': '视频授权未生效，报警仍会显示',
+    'lease_expired': '视频授权已到期，请等待更新或联系管理员；报警仍会显示',
+    'invalid_lease': '视频授权期限不可用，请刷新或联系管理员；报警仍会显示',
     'pending': '正在准备视频授权…',
-    'released': '认领已释放',
+    'released': '认领已释放，视频授权已被撤销',
+    'revoked': '视频授权已被撤销，报警仍会显示',
 }
 
 
@@ -42,10 +45,13 @@ class SessionStore(CredentialStore):
         except Exception:
             raise CredentialError('登录信息未能保存到系统安全存储；本次可用，下次启动需重新输入授权码。') from None
 
-    def clear_session(self):
+    def clear_session(self, expected_token=None):
         try:
             vault = self.vault()
-            if vault.get_password(SESSION_SERVICE, SESSION_ACCOUNT) is not None:
+            raw = vault.get_password(SESSION_SERVICE, SESSION_ACCOUNT)
+            if expected_token is not None and (raw is None or json.loads(raw).get('token') != expected_token):
+                return
+            if raw is not None:
                 vault.delete_password(SESSION_SERVICE, SESSION_ACCOUNT)
         except Exception:
             raise CredentialError('未能清除床位监护登录信息，请检查系统安全存储。') from None
@@ -83,8 +89,8 @@ def claim_id(claim):
 
 
 def active_claim(claim):
-    return claim.get('status') not in (0, '0', 'released') \
-        and claim.get('state') not in (0, '0', 'released', 'not_found') and claim.get('grant_state') != 'released'
+    return claim.get('status') not in (0, '0', 'released', 'expired', 'revoked') \
+        and claim.get('state') not in (0, '0', 'released', 'not_found', 'expired', 'revoked') and claim.get('grant_state') != 'released'
 
 
 def title(bed):
@@ -102,21 +108,29 @@ def device_ip(bed):
 
 
 def unavailable(claim):
-    reason = claim.get('video_unavailable_reason') or claim.get('grant_state') or ''
-    return VIDEO_REASONS.get(reason, '')
+    reason = claim.get('video_unavailable_reason') or claim.get('grant_error') or claim.get('reason') or claim.get('grant_state') or ''
+    if reason in VIDEO_REASONS:
+        return VIDEO_REASONS[reason]
+    if reason != 'applied':
+        return '视频授权状态不可用，请刷新或联系管理员；报警仍会显示'
+    if not playback_url(claim):
+        return '视频播放凭据不可用，请刷新或联系管理员；报警仍会显示'
+    return ''
 
 
 def playback_url(claim):
     """只接受与设备地址一致的局域网 RTSP，拒绝带额外凭据的服务端 URL。"""
+    if any(claim.get(field) in ('lease_expired', 'invalid_lease') for field in ('video_unavailable_reason', 'grant_error', 'reason')):
+        return ''
     if not active_claim(claim) or claim.get('grant_state') not in ('pending', 'applied'):
         return ''
     ip = str(claim.get('device_ip') or '')
     if not valid_ip(ip):
         return ''
-    parts = urlsplit(str(claim.get('rtsp_url') or f'rtsp://{ip}:8554/live'))
-    if parts.scheme != 'rtsp' or parts.hostname != ip or parts.username or parts.password:
-        return ''
     try:
+        parts = urlsplit(str(claim.get('rtsp_url') or f'rtsp://{ip}:8554/live'))
+        if parts.scheme != 'rtsp' or parts.hostname != ip or parts.username or parts.password:
+            return ''
         port = parts.port or 8554
     except ValueError:
         return ''

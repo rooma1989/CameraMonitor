@@ -70,7 +70,7 @@ class BedsideClient:
         return self.call('DELETE', f'/claims/{int(claim_id)}', token)
 
     def release_all(self, token):
-        return self.call('POST', '/claims/release-all', token)
+        return self.call('POST', '/claims/release-all', token, timeout=(1.0, 1.5))
 
     def heartbeat(self, token, ip, claim_ids):
         return self.call('POST', '/heartbeat', token, dict(pc_lan_ip=ip, claim_ids=claim_ids))
@@ -78,14 +78,14 @@ class BedsideClient:
     def alerts(self, token):
         return self.call('GET', '/alerts', token)
 
-    def call(self, method, path, token='', body=None):
+    def call(self, method, path, token='', body=None, timeout=(2.0, 3.0)):
         headers = {'Accept': 'application/json'}
         if token:
             headers['Authorization'] = 'Bearer ' + token
             headers['token'] = token
         try:
             response = self.session.request(method, self.base_url + path, headers=headers, json=body,
-                                            timeout=(2.0, 3.0), allow_redirects=False)
+                                            timeout=timeout, allow_redirects=False)
         except requests.RequestException:
             raise ApiError(message='无法连接机构服务，正在尝试恢复，请检查网络。') from None
         try:

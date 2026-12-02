@@ -12,8 +12,8 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from camera_monitor.cloud_channel import CloudChannel, channel_url
 from camera_monitor.credentials import CredentialError
 from . import __version__
-from .api import ApiError, PERMANENT_FAILURES
-from .state import SessionStore, active_claim, claim_id, device_ip, route_ip
+from .api import ApiError, BedsideClient, PERMANENT_FAILURES
+from .state import SessionStore, active_claim, claim_id, device_ip, route_ip, title
 
 
 class Requests(QThread):
@@ -84,6 +84,7 @@ class Controller(QObject):
     connection_changed = Signal(bool)
     busy_changed = Signal(bool)
     exit_ready = Signal()
+    lost_claims_changed = Signal(object)
 
     def __init__(self, client, settings, store=None, parent=None, clock=time.monotonic,
                  worker=None, channel_factory=BedsideChannel, ip_resolver=route_ip):
@@ -91,15 +92,31 @@ class Controller(QObject):
         self.client, self.settings = client, settings
         self.store = store or SessionStore()
         self.clock, self.channel_factory, self.ip_resolver = clock, channel_factory, ip_resolver
+        # requests.Session is not shared across the two worker threads.
+        self.renewal_client = BedsideClient(client.base_url) if worker is None and isinstance(client, BedsideClient) else client
         self.worker = worker or Requests(self)
         self.worker.result.connect(self._result)
         self.worker.failure.connect(self._failure)
         self.worker.finished.connect(self._worker_finished)
+        # Renewal has its own queue: slow bed/detail/alert requests cannot starve the lease.
+        self.renewal_worker = Requests(self) if worker is None else self.worker
+        self.exit_worker = self.exit_client = None
+        self.workers_closed = False
+        if self.renewal_worker is not self.worker:
+            self.renewal_worker.result.connect(self._result)
+            self.renewal_worker.failure.connect(self._failure)
+            self.renewal_worker.finished.connect(self._worker_finished)
+            self.renewal_worker.start()
         self.worker.start()
         self.token = self.auth_code = ''
         self.profile = {}
         self.beds, self.claims, self.alerts = [], {}, {}
         self.released_ids = set()
+        self.intentional_releases = set()
+        self.lost_claims = {}
+        self.login_retry_at = None
+        self.login_attempt = 0
+        self.persisted_token = ''
         self.channel = None
         self.pending = {}
         self.epoch = 0
@@ -120,6 +137,7 @@ class Controller(QObject):
             self.notice.emit(str(exc))
             return
         if session and session.get('auth_code'):
+            self.persisted_token = session.get('token', '')
             self.login(session['auth_code'])
 
     def _request(self, kind, fn, args=(), priority=10):
@@ -131,15 +149,43 @@ class Controller(QObject):
         self.pending[tag] = dict(kind=kind, epoch=self.epoch)
         if kind.startswith('detail:'):
             self.pending[tag]['revision'] = self.claims.get(int(kind.split(':')[1]), {}).get('revision')
-        self.worker.submit(tag, fn, args, priority)
+        if kind == 'heartbeat':
+            self.pending[tag]['revisions'] = {cid: c.get('revision') for cid, c in self.claims.items()}
+        worker = self.renewal_worker if kind in ('heartbeat', 'quit', 'logout') else self.worker
+        if kind == 'quit' and self.exit_worker is not None:
+            worker = self.exit_worker
+        worker.submit(tag, fn, args, priority)
 
     def login(self, auth_code):
         if not auth_code.strip():
             self.notice.emit('请输入管理员提供的床位监护授权码。')
             return
+        self.epoch += 1
+        self.pending.clear()
+        self.worker.discard_pending()
+        if self.renewal_worker is not self.worker:
+            self.renewal_worker.discard_pending()
+        self.logged_in = False
+        self.connection_changed.emit(False)
+        if self.channel:
+            self.channel.stop()
         self.auth_code = auth_code.strip()
+        self.login_attempt = 0
+        self.login_retry_at = None
+        self.timer.start()
+        self._login_request()
+
+    def _login_request(self):
+        self.login_retry_at = None
         self.busy_changed.emit(True)
         self._request('login', self.client.login, (self.auth_code, self.uid, platform.node()[:120], __version__), 0)
+
+    def _retry_login(self, message):
+        delay = min(30, 2 ** min(self.login_attempt + 1, 5))
+        self.login_attempt += 1
+        self.login_retry_at = self.clock() + delay
+        self.timer.start()
+        self.notice.emit(f'{message} 将在{delay}秒后自动重试。')
 
     def refresh(self):
         if self.logged_in:
@@ -168,6 +214,7 @@ class Controller(QObject):
                       (self.token, int(bed['bed_id']), ip), 2)
 
     def release(self, cid):
+        self.intentional_releases.add(int(cid))
         self._request(f'release:{int(cid)}', self.client.release, (self.token, int(cid)), 1)
 
     def refresh_claim(self, cid):
@@ -175,13 +222,32 @@ class Controller(QObject):
             self._request(f'detail:{int(cid)}', self.client.claim_detail, (self.token, int(cid)), 4)
 
     def release_all(self):
+        self.intentional_releases.update(self.claims)
         self._request('release-all', self.client.release_all, (self.token,), 1)
 
     def logout(self):
-        self._request('logout', self.client.release_all, (self.token,), 0)
+        self.epoch += 1
+        self.pending.clear()
+        self.worker.discard_pending()
+        if self.renewal_worker is not self.worker:
+            self.renewal_worker.discard_pending()
+        self.login_retry_at = None
+        self.timer.stop()
+        self.logged_in = False
+        self.intentional_releases.update(self.claims)
+        if self.channel:
+            self.channel.stop()
+        if self.token:
+            self._request('logout', self.renewal_client.release_all, (self.token,), 0)
+        else:
+            self._revoke('已退出登录。')
 
     def tick(self):
-        if not self.logged_in or self.closing:
+        if self.closing:
+            return
+        if not self.logged_in:
+            if self.auth_code and self.login_retry_at is not None and self.clock() >= self.login_retry_at:
+                self._login_request()
             return
         now = self.clock()
         ip = self._ip()
@@ -189,12 +255,12 @@ class Controller(QObject):
         if ip:
             self.local_ip = ip
         online = self.channel is not None and self.channel.online
-        if changed or (not online and now - self.last_beat >= 10):
+        if changed or now - self.last_beat >= 10:
             self.last_beat = now
             if online:
                 self.channel.send(dict(self.heartbeat_payload(), type='heartbeat'))
-            elif self.local_ip:
-                self._request('heartbeat', self.client.heartbeat,
+            if self.local_ip:
+                self._request('heartbeat', self.renewal_client.heartbeat,
                               (self.token, self.local_ip, list(self.claims)), 1)
         if not online and now - self.last_alerts >= 2:
             self.last_alerts = now
@@ -213,11 +279,14 @@ class Controller(QObject):
             self.busy_changed.emit(False)
             token = data.get('token')
             if not isinstance(token, str) or not token:
-                self.notice.emit('登录响应不完整，请稍后重试。')
+                self._retry_login('登录响应不完整。')
                 return
+            self.login_retry_at = None
+            self.login_attempt = 0
             self.token, self.profile, self.logged_in = token, data.get('profile') or {}, True
             try:
                 self.store.save_session(self.auth_code, self.token)
+                self.persisted_token = self.token
             except CredentialError as exc:
                 self.notice.emit(str(exc))
             self.released_ids.clear()
@@ -258,7 +327,10 @@ class Controller(QObject):
         elif kind == 'logout':
             self._revoke('已退出登录。')
         elif kind == 'heartbeat':
-            self._claims(data.get('claims', []))
+            revisions = context.get('revisions', {})
+            rows = [row for row in self._valid_claim_rows(data.get('claims', []))
+                    if self.claims.get(claim_id(row), {}).get('revision') == revisions.get(claim_id(row))]
+            self._claims(rows)
         elif kind == 'alerts':
             self._alerts(data.get('alerts', []), replace=True)
 
@@ -272,16 +344,26 @@ class Controller(QObject):
             self._finish_quit()
             return
         self.busy_changed.emit(False)
+        if kind.startswith('detail:') and self.claims.get(int(kind.split(':')[1]), {}).get('revision') != context.get('revision'):
+            return
         if kind.startswith('detail:') and error.failure_code in ('CLAIM_NOT_FOUND', 'BED_NOT_FOUND'):
-            self.claims.pop(int(kind.split(':')[1]), None)
+            self._lost_claim(int(kind.split(':')[1]))
             self._emit_claims()
         elif error.failure_code in PERMANENT_FAILURES:
             self._revoke(str(error))
         elif self.logged_in and (error.failure_code == 'INVALID_TOKEN' or error.status == 401):
-            if self.channel:
-                self.channel.stop()
-            self.login(self.auth_code)
+            self._denied('INVALID_TOKEN')
+        elif kind == 'login' and error.status in (401, 403):
+            self._revoke('工作站登录授权被拒绝，请联系管理员核对授权码。')
+        elif kind == 'login':
+            self._retry_login(str(error))
+        elif kind == 'logout':
+            self._revoke('已退出登录；暂未收到释放确认，认领将在心跳超时后自动释放。')
         else:
+            if kind.startswith('release:'):
+                self.intentional_releases.discard(int(kind.split(':')[1]))
+            elif kind == 'release-all':
+                self.intentional_releases.clear()
             self.notice.emit(str(error))
 
     def _open_channel(self, url):
@@ -296,10 +378,14 @@ class Controller(QObject):
             return
         self.channel = self.channel_factory(str(url),
             lambda: dict(token=self.token, client_uid=self.uid, app_version=__version__), self.heartbeat_payload, self)
-        self.channel.online_changed.connect(self._online)
-        self.channel.message.connect(self._message)
-        self.channel.denied.connect(self._denied)
-        self.channel.replaced.connect(self._replaced)
+        channel, epoch = self.channel, self.epoch
+        def current(callback, *args):
+            if self.channel is channel and self.epoch == epoch and self.logged_in and not self.closing:
+                callback(*args)
+        channel.online_changed.connect(lambda online: current(self._online, online))
+        channel.message.connect(lambda message: current(self._message, message))
+        channel.denied.connect(lambda code: current(self._denied, code))
+        channel.replaced.connect(lambda: current(self._replaced))
         self.channel.start()
 
     def _online(self, online):
@@ -332,7 +418,7 @@ class Controller(QObject):
 
     def _denied(self, code):
         if code == 'INVALID_TOKEN' and self.auth_code:
-            self.claims.clear()
+            self.claims = {cid: dict(row, grant_state='revoked') for cid, row in self.claims.items()}
             self._emit_claims()
             if self.channel:
                 self.channel.stop()
@@ -341,21 +427,31 @@ class Controller(QObject):
             self._revoke(str(ApiError(code)))
 
     def _replaced(self):
-        self._revoke('本工作站的连接已被新的登录替代，请重新登录。')
+        self._revoke('本工作站的连接已被新的登录替代，请重新登录。', clear_session=False)
+
+    @staticmethod
+    def _valid_claim_rows(rows):
+        valid = []
+        for row in rows if isinstance(rows, (list, tuple)) else []:
+            if isinstance(row, dict):
+                try:
+                    if claim_id(row) > 0:
+                        valid.append(row)
+                except (ValueError, TypeError):
+                    continue
+        return valid
 
     def _claims(self, rows, replace=False):
+        rows = self._valid_claim_rows(rows)
+        if replace:
+            incoming = {claim_id(row) for row in rows if isinstance(row, dict)}
+            for cid in set(self.claims) - incoming:
+                self._lost_claim(cid)
         fresh = {} if replace else dict(self.claims)
         for row in rows:
-            if not isinstance(row, dict):
-                continue
-            try:
-                cid = claim_id(row)
-            except (ValueError, TypeError):
-                continue
-            if not cid:
-                continue
+            cid = claim_id(row)
             if not active_claim(row):
-                self.released_ids.add(cid)
+                self._lost_claim(cid)
                 fresh.pop(cid, None)
                 continue
             if cid in self.released_ids:
@@ -363,10 +459,29 @@ class Controller(QObject):
             previous = self.claims.get(cid, {})
             same_revision = not row.get('revision') or previous.get('revision') == row.get('revision')
             merged = dict(previous if same_revision else {}, **row)
+            # Metadata may be partial, but absent authorization fields never inherit
+            # a previous playable snapshot.
+            for field in ('grant_state', 'username', 'password', 'device_ip', 'video_unavailable_reason', 'grant_error', 'reason'):
+                if field not in row:
+                    merged.pop(field, None)
             if merged.get('bed_id'):
                 fresh[cid] = merged
+                for lost_id, lost in list(self.lost_claims.items()):
+                    if lost.get('bed_id') == merged['bed_id']:
+                        self.lost_claims.pop(lost_id)
         self.claims = fresh
+        self.lost_claims_changed.emit(dict(self.lost_claims))
         self._emit_claims()
+
+    def _lost_claim(self, cid):
+        previous = self.claims.pop(cid, None)
+        if previous and cid not in self.intentional_releases and not self.closing:
+            bed = next((b for b in self.beds if b.get('bed_id') == previous.get('bed_id')), previous)
+            message = f'{title(bed)}：认领已被释放或到期，画面和报警已停止。请确认后手动重新认领；如为管理员释放，请联系管理员。'
+            self.lost_claims[cid] = dict(bed_id=previous.get('bed_id'), message=message)
+            self.notice.emit(message)
+        self.released_ids.add(cid)
+        self.lost_claims_changed.emit(dict(self.lost_claims))
 
     def _emit_claims(self):
         owned = {int(c['bed_id']) for c in self.claims.values()}
@@ -388,23 +503,29 @@ class Controller(QObject):
         self.alerts = current
         self.alerts_changed.emit(dict(current))
 
-    def _revoke(self, message):
+    def _revoke(self, message, clear_session=True):
         self.timer.stop()
+        self.login_retry_at = None
         self.logged_in = False
         self.epoch += 1
         self.pending.clear()
         self.worker.discard_pending()
+        if self.renewal_worker is not self.worker:
+            self.renewal_worker.discard_pending()
         if self.channel:
             self.channel.stop()
         self.claims.clear()
         self.alerts.clear()
         self.token = ''
         self.auth_code = ''
+        self.lost_claims.clear()
+        self.lost_claims_changed.emit({})
         self._emit_claims()
         self.session_changed.emit(None)
         self.notice.emit(message)
         try:
-            self.store.clear_session()
+            if clear_session and self.persisted_token:
+                self.store.clear_session(expected_token=self.persisted_token)
         except CredentialError as exc:
             self.notice.emit(str(exc))
 
@@ -412,13 +533,29 @@ class Controller(QObject):
         if self.closing:
             return
         self.closing = True
+        self.epoch += 1
+        self.login_retry_at = None
+        self.intentional_releases.update(self.claims)
         self.timer.stop()
         if self.channel:
             self.channel.stop()
         self.worker.discard_pending()
         self.pending.clear()
+        if self.renewal_worker is not self.worker:
+            self.renewal_worker.discard_pending()
         if self.logged_in:
-            self._request('quit', self.client.release_all, (self.token,), -100)
+            release_client = self.renewal_client
+            if self.renewal_worker is not self.worker:
+                # A pending heartbeat may be waiting on its read timeout. Start the
+                # exit attempt immediately, without sharing its Session or queue.
+                self.exit_client = BedsideClient(self.client.base_url) if isinstance(self.client, BedsideClient) else self.client
+                self.exit_worker = Requests(self)
+                self.exit_worker.result.connect(self._result)
+                self.exit_worker.failure.connect(self._failure)
+                self.exit_worker.finished.connect(self._worker_finished)
+                self.exit_worker.start()
+                release_client = self.exit_client
+            self._request('quit', release_client.release_all, (self.token,), -100)
         else:
             self._finish_quit()
 
@@ -426,8 +563,20 @@ class Controller(QObject):
         self.claims.clear()
         self._emit_claims()
         self.worker.stop()
+        if self.renewal_worker is not self.worker:
+            self.renewal_worker.stop()
+        if self.exit_worker is not None:
+            self.exit_worker.stop()
 
     def _worker_finished(self):
+        workers = [self.worker, self.renewal_worker, self.exit_worker]
+        if self.workers_closed or (self.renewal_worker is not self.worker and any(w and w.isRunning() for w in workers)):
+            return
+        self.workers_closed = True
         self.client.close()
+        if self.renewal_client is not self.client:
+            self.renewal_client.close()
+        if self.exit_client is not None and self.exit_client is not self.client:
+            self.exit_client.close()
         if self.closing:
             self.exit_ready.emit()

@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from PySide6.QtCore import QCoreApplication, QSettings, Qt, QTimer, QEvent, QObject
+from PySide6.QtCore import QCoreApplication, QSettings, Qt, QTimer, QEvent, QObject, Signal, QLockFile, QStandardPaths
 from PySide6.QtGui import QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QListWidget, QListWidgetItem, QSplitter, QScrollArea,
@@ -58,6 +58,8 @@ class Tile(QFrame):
         self.restart_pending = False
         self.want_video = True
         self.retiring = False
+        self.decoder_live = False
+        self.decoder_status = '正在连接床旁屏…'
         layout = QVBoxLayout(self)
         layout.setContentsMargins(14, 12, 14, 12)
         header = QHBoxLayout()
@@ -91,33 +93,52 @@ class Tile(QFrame):
         self.retry_timer.setSingleShot(True)
         self.retry_timer.setInterval(3000)
         self.retry_timer.timeout.connect(self.retry)
+        self.highlight_timer = QTimer(self)
+        self.highlight_timer.setSingleShot(True)
+        self.highlight_timer.setInterval(5000)
+        self.highlight_timer.timeout.connect(lambda: self.setStyleSheet(''))
 
     def set_claim(self, claim, bed):
         self.claim = dict(claim)
         self.heading.setText(title(bed or claim))
         self.person.setText(resident(bed or claim))
         message = unavailable(claim)
-        self.status.setText(message or '实时画面 · 无音频')
         url = playback_url(claim) if self.want_video else ''
         if url != self.active_url:
             self.active_url = url
+            self.decoder_live = False
+            self.decoder_status = '正在连接床旁屏…'
+            self.surface.reset(self.decoder_status)
             self.restart_pending = bool(url)
             self.stop_decoder()
             if self.decoder is None:
                 self.start_decoder()
-        if not url:
-            self.surface.reset(message or '点击“打开画面”查看实时视频')
+        if not self.want_video:
+            self.status.setText('画面已停止，报警仍会显示')
+            self.surface.reset('点击“打开画面”查看实时视频')
+        elif not url:
+            self.status.setText(message or '视频暂不可用，报警仍会显示')
+            self.surface.reset(message or '视频暂不可用，报警仍会显示')
+        else:
+            self.status.setText(self.decoder_status)
         self.toggle.setText('停止画面' if self.want_video else '打开画面')
 
     def start_decoder(self):
         if not self.active_url or self.retiring or self.decoder is not None:
             return
-        self.surface.reset('正在连接床旁屏…')
+        self.decoder_live = False
+        self.decoder_status = '正在连接床旁屏…'
+        self.status.setText(self.decoder_status)
+        self.surface.reset(self.decoder_status)
         self.restart_pending = False
         self.decoder = self.decoder_factory(self.active_url, self, max_width=1280, transport='tcp')
-        self.decoder.ready.connect(self.ready)
-        self.decoder.recovering.connect(self.recovering)
-        self.decoder.error.connect(self.failed)
+        decoder, url = self.decoder, self.active_url
+        def current(callback, text):
+            if self.decoder is decoder and self.active_url == url and not self.retiring:
+                callback(text)
+        decoder.ready.connect(lambda text: current(self.ready, text))
+        decoder.recovering.connect(lambda text: current(self.recovering, text))
+        decoder.error.connect(lambda text: current(self.failed, text))
         self.decoder.finished.connect(self.decoder_finished)
         self.decoder.start()
 
@@ -140,13 +161,25 @@ class Tile(QFrame):
                 self.retry_timer.start()
 
     def ready(self, text):
+        if not self.active_url or self.retiring:
+            return
+        self.decoder_live = True
+        self.decoder_status = text
         self.status.setText(text)
 
     def recovering(self, text):
+        if not self.active_url or self.retiring:
+            return
+        self.decoder_live = False
+        self.decoder_status = text
         self.status.setText(text)
         self.surface.reset(text)
 
     def failed(self, text):
+        if not self.active_url or self.retiring:
+            return
+        self.decoder_live = False
+        self.decoder_status = text
         self.status.setText(text)
         self.surface.reset(text)
         self.controller.refresh_claim(self.cid)
@@ -157,7 +190,7 @@ class Tile(QFrame):
             self.start_decoder()
 
     def render(self):
-        if self.decoder:
+        if self.decoder and self.decoder_live and self.active_url and self.want_video and not self.restart_pending:
             image = self.decoder.take_frame()
             if image is not None:
                 self.surface.show_frame(image)
@@ -180,6 +213,7 @@ class Tile(QFrame):
 
 
 class BedsideWindow(QMainWindow):
+    shutdown_complete = Signal()
     def __init__(self, controller, settings, autostart=None, decoder_factory=BedsideDecoder):
         super().__init__()
         self.controller, self.settings = controller, settings
@@ -189,6 +223,7 @@ class BedsideWindow(QMainWindow):
         self.alert_keys = set()
         self.close_allowed = False
         self.quitting = False
+        self.session_ending = False
         self.lock = ScreenLock(settings)
         self.setWindowTitle('床位监护 · 护理工作站')
         self.resize(1440, 900)
@@ -227,6 +262,11 @@ class BedsideWindow(QMainWindow):
         self.notice.setWordWrap(True)
         self.notice.hide()
         outer.addWidget(self.notice)
+        self.claim_notice = label('', 'notice')
+        self.claim_notice.setWordWrap(True)
+        self.claim_notice.setStyleSheet('background: #fee2e2; color: #991b1b; padding: 14px; font-weight: 650;')
+        self.claim_notice.hide()
+        outer.addWidget(self.claim_notice)
         self.pages = QStackedWidget()
         outer.addWidget(self.pages, 1)
         self.build_login()
@@ -236,6 +276,7 @@ class BedsideWindow(QMainWindow):
         controller.claims_changed.connect(self.claims_changed)
         controller.alerts_changed.connect(self.alerts_changed)
         controller.notice.connect(self.show_notice)
+        controller.lost_claims_changed.connect(self.lost_claims_changed)
         controller.session_changed.connect(self.session_changed)
         controller.connection_changed.connect(self.connection_changed)
         controller.busy_changed.connect(self.login_busy)
@@ -372,12 +413,17 @@ class BedsideWindow(QMainWindow):
             self.institution.setText(str(profile.get('institution_name') or profile.get('name') or '护理工作站'))
             self.notice.hide()
 
+    def lost_claims_changed(self, losses):
+        self.claim_notice.setText('\n'.join(row['message'] for row in losses.values()))
+        self.claim_notice.setVisible(bool(losses))
+
     def show_notice(self, text):
         self.notice.setText(text)
         self.notice.show()
 
     def connection_changed(self, online):
-        self.connection.setText('● 实时连接' if online else '● 网络恢复中，监护仍在继续')
+        offline = '● 实时通道恢复中，已切换网络轮询' if self.controller.logged_in else '● 登录恢复中，暂无法接收新报警'
+        self.connection.setText('● 实时连接' if online else offline)
         self.connection.setStyleSheet('color: #15803d;' if online else 'color: #b45309;')
 
     def beds_changed(self, beds):
@@ -435,8 +481,9 @@ class BedsideWindow(QMainWindow):
             if cid not in claims:
                 tile = self.tiles.pop(cid)
                 self.grid.removeWidget(tile)
-                tile.retire()
                 self.retired_tiles.append(tile)
+                tile.destroyed.connect(lambda _obj=None, item=tile: self.forget_retired(item))
+                tile.retire()
         for cid, claim in claims.items():
             if cid not in self.tiles:
                 self.tiles[cid] = Tile(self.controller, cid, self.wall, self.decoder_factory)
@@ -447,6 +494,10 @@ class BedsideWindow(QMainWindow):
         self.scroll.setVisible(bool(claims))
         self.relayout()
         self.render_beds()
+
+    def forget_retired(self, tile):
+        if tile in self.retired_tiles:
+            self.retired_tiles.remove(tile)
 
     def relayout(self, *_):
         columns = int(self.columns.currentText() or 2)
@@ -461,6 +512,7 @@ class BedsideWindow(QMainWindow):
     def alerts_changed(self, snapshots):
         self.alarm_list.clear()
         keys = set()
+        new_item = None
         for bed_id, snapshot in snapshots.items():
             bed = next((b for b in self.controller.beds if int(b['bed_id']) == int(bed_id)), {'bed_id': bed_id})
             for alert in alert_entries(snapshot):
@@ -468,18 +520,20 @@ class BedsideWindow(QMainWindow):
                 item = QListWidgetItem(f"{title(bed)}\n{resident(bed)} · {alert['label']}")
                 item.setData(Qt.ItemDataRole.UserRole, bed_id)
                 self.alarm_list.addItem(item)
+                if new_item is None and (bed_id, alert['key']) not in self.alert_keys:
+                    new_item = item
         self.alarm_heading.setText(f'当前报警 · {len(keys)}')
         if keys - self.alert_keys:
             QApplication.alert(self, 5000)
-            self.show_alarm_popup()
+            self.show_alarm_popup(new_item)
         self.alert_keys = keys
 
-    def show_alarm_popup(self):
+    def show_alarm_popup(self, new_item=None):
         if getattr(self, 'alarm_popup', None) is not None:
             self.alarm_popup.close()
         if not self.alarm_list.count():
             return
-        first = self.alarm_list.item(0)
+        first = new_item if new_item is not None else self.alarm_list.item(0)
         dialog = self.alarm_popup = QDialog(self)
         dialog.setWindowTitle('床位报警提醒')
         dialog.setModal(False)
@@ -517,6 +571,7 @@ class BedsideWindow(QMainWindow):
                     tile.toggle_video()
                 self.scroll.ensureWidgetVisible(tile)
                 tile.setStyleSheet('QFrame#card { border: 2px solid #f59e0b; background: white; border-radius: 12px; }')
+                tile.highlight_timer.start()
                 break
 
     def release_all(self):
@@ -561,9 +616,18 @@ class BedsideWindow(QMainWindow):
             event.accept()
             return
         event.ignore()
+        if self.session_ending:
+            event.accept()
+            self.begin_quit()
+            return
         if self.quitting:
             return
         if self.isFullScreen() and not request_unlock(self, self.lock):
+            return
+        self.begin_quit()
+
+    def begin_quit(self):
+        if self.quitting:
             return
         self.quitting = True
         self.show_notice('正在释放床位并关闭画面，请稍候…')
@@ -589,6 +653,7 @@ class BedsideWindow(QMainWindow):
         self.close_timer.stop()
         self.close_allowed = True
         self.close()
+        self.shutdown_complete.emit()
 
 
 class QuitGuard(QObject):
@@ -604,6 +669,25 @@ class QuitGuard(QObject):
         return False
 
 
+def allow_session_quit(app, window):
+    def session_end(_manager):
+        # Never request interaction/cancel shutdown. The OS may terminate us before
+        # the asynchronous, timeout-limited release completes; the lease is the fallback.
+        window.session_ending = True
+        window.begin_quit()
+    app.commitDataRequest.connect(session_end)
+
+
+def instance_lock(path=None):
+    if path is None:
+        folder = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / 'bedside-workstation.lock'
+    lock = QLockFile(str(path))
+    lock.setStaleLockTime(0)  # Never steal a live instance's lock based on elapsed time.
+    return lock if lock.tryLock(0) else None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='床位监护护理工作站')
     parser.add_argument('--server', default=DEFAULT_BASE_URL)
@@ -613,6 +697,10 @@ def main(argv=None):
     app = QApplication.instance() or QApplication(sys.argv[:1])
     QCoreApplication.setOrganizationName('BedsideMonitor')
     QCoreApplication.setApplicationName('BedsideMonitor')
+    lock = instance_lock()
+    if lock is None:
+        QMessageBox.information(None, '床位监护已运行', '床位监护工作站已经运行，请切换到现有窗口。')
+        return 0
     settings = QSettings('BedsideMonitor', 'Workstation')
     try:
         client = BedsideClient(args.server)
@@ -621,6 +709,9 @@ def main(argv=None):
         return 2
     controller = Controller(client, settings)
     window = BedsideWindow(controller, settings)
+    app.setQuitOnLastWindowClosed(False)
+    window.shutdown_complete.connect(app.quit)
+    allow_session_quit(app, window)
     guard = QuitGuard(window)
     app.installEventFilter(guard)
     icon = Path(__file__).resolve().parents[1] / 'camera_monitor' / 'assets' / 'app-icon.png'
