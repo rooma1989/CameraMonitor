@@ -120,7 +120,7 @@ def unavailable(claim):
 
 def playback_url(claim):
     """只接受与设备地址一致的局域网 RTSP，拒绝带额外凭据的服务端 URL。"""
-    if any(claim.get(field) in ('lease_expired', 'invalid_lease') for field in ('video_unavailable_reason', 'grant_error', 'reason')):
+    if claim.get('video_unavailable_reason') or any(claim.get(field) in VIDEO_REASONS for field in ('grant_error', 'reason')):
         return ''
     if not active_claim(claim) or claim.get('grant_state') not in ('pending', 'applied'):
         return ''

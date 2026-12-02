@@ -102,6 +102,8 @@ class Controller(QObject):
         self.renewal_worker = Requests(self) if worker is None else self.worker
         self.exit_worker = self.exit_client = None
         self.workers_closed = False
+        self.finish_release_after_mutations = False
+        self.alert_generation = 0
         if self.renewal_worker is not self.worker:
             self.renewal_worker.result.connect(self._result)
             self.renewal_worker.failure.connect(self._failure)
@@ -149,9 +151,11 @@ class Controller(QObject):
         self.pending[tag] = dict(kind=kind, epoch=self.epoch)
         if kind.startswith('detail:'):
             self.pending[tag]['revision'] = self.claims.get(int(kind.split(':')[1]), {}).get('revision')
+        if kind == 'alerts':
+            self.pending[tag]['alert_generation'] = self.alert_generation
         if kind == 'heartbeat':
             self.pending[tag]['revisions'] = {cid: c.get('revision') for cid, c in self.claims.items()}
-        worker = self.renewal_worker if kind in ('heartbeat', 'quit', 'logout') else self.worker
+        worker = self.renewal_worker if kind in ('heartbeat', 'quit') else self.worker
         if kind == 'quit' and self.exit_worker is not None:
             worker = self.exit_worker
         worker.submit(tag, fn, args, priority)
@@ -238,7 +242,7 @@ class Controller(QObject):
         if self.channel:
             self.channel.stop()
         if self.token:
-            self._request('logout', self.renewal_client.release_all, (self.token,), 0)
+            self._request('logout', self.client.release_all, (self.token,), 0)
         else:
             self._revoke('已退出登录。')
 
@@ -331,7 +335,7 @@ class Controller(QObject):
             rows = [row for row in self._valid_claim_rows(data.get('claims', []))
                     if self.claims.get(claim_id(row), {}).get('revision') == revisions.get(claim_id(row))]
             self._claims(rows)
-        elif kind == 'alerts':
+        elif kind == 'alerts' and context.get('alert_generation') == self.alert_generation:
             self._alerts(data.get('alerts', []), replace=True)
 
     def _failure(self, tag, error):
@@ -409,6 +413,7 @@ class Controller(QObject):
             if isinstance(rows, list):
                 self._claims(rows)
         elif kind == 'bed_alert':
+            self.alert_generation += 1
             payload = message.get('data') if isinstance(message.get('data'), dict) else message
             self._alerts(payload.get('alerts') or [payload])
         elif kind == 'revoked':
@@ -533,6 +538,7 @@ class Controller(QObject):
         if self.closing:
             return
         self.closing = True
+        self.finish_release_after_mutations = any(v['kind'].startswith('claim:') for v in self.pending.values())
         self.epoch += 1
         self.login_retry_at = None
         self.intentional_releases.update(self.claims)
@@ -571,6 +577,21 @@ class Controller(QObject):
     def _worker_finished(self):
         workers = [self.worker, self.renewal_worker, self.exit_worker]
         if self.workers_closed or (self.renewal_worker is not self.worker and any(w and w.isRunning() for w in workers)):
+            return
+        if self.closing and self.finish_release_after_mutations:
+            # The first release is immediate. A claim already executing in the
+            # ordinary worker may commit afterwards; fence its completion before
+            # this final release and only then allow voluntary process exit.
+            self.finish_release_after_mutations = False
+            previous = self.exit_worker
+            self.exit_worker = Requests(self)
+            self.exit_worker.result.connect(self._result)
+            self.exit_worker.failure.connect(self._failure)
+            self.exit_worker.finished.connect(self._worker_finished)
+            self.exit_worker.start()
+            if previous is not None:
+                previous.deleteLater()
+            self._request('quit', (self.exit_client or self.renewal_client).release_all, (self.token,), -100)
             return
         self.workers_closed = True
         self.client.close()
