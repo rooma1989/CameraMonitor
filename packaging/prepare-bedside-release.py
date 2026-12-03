@@ -16,7 +16,7 @@ parser.add_argument('--target', choices=('Windows11-x64', 'macOS-AppleSilicon'),
 parser.add_argument('--input', type=Path, required=True)
 parser.add_argument('--output', type=Path, required=True)
 args = parser.parse_args()
-version = re.search(r"__version__\s*=\s*'([^']+)'", (root / 'bedside_monitor/__init__.py').read_text()).group(1)
+version = re.search(r"__version__\s*=\s*'([^']+)'", (root / 'bedside_monitor/__init__.py').read_text(encoding='utf-8')).group(1)
 commit = os.environ.get('GITHUB_SHA') or subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
 assert re.fullmatch(r'[0-9a-f]{40}', commit)
 if os.environ.get('GITHUB_REF', '').startswith('refs/tags/'):

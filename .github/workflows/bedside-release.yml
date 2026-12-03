@@ -33,13 +33,23 @@ jobs:
           cache-dependency-path: |
             requirements-bedside.txt
             packaging/requirements-build.txt
-      - name: Install independent bedside runtime
-        run: python -m pip install -r requirements-bedside.txt -r packaging/requirements-build.txt
+      - name: Install original CameraMonitor regression runtime
+        run: python -m pip install -r requirements.txt -r packaging/requirements-build.txt
       - name: Run full regression suite
         env:
           QT_QPA_PLATFORM: offscreen
           PYTHONIOENCODING: utf-8
         run: python -m unittest discover -s tests -v
+      - name: Install independent bedside runtime
+        run: python -m pip install -r requirements-bedside.txt
+      - name: Check bedside and shared modules on the shipped runtime
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONIOENCODING: utf-8
+          PYTHONPATH: tests
+        run: |
+          python -m unittest discover -s tests -p 'test_bedside*.py' -v
+          python -m unittest test_credentials test_autostart test_screen_lock test_playback test_live_edge test_cloud_channel -v
       - name: Build independent application
         run: python -m PyInstaller --noconfirm --clean --distpath dist-bedside --workpath build-bedside packaging/${{ matrix.spec }}
       - name: Check Windows bundle
