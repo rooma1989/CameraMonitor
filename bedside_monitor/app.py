@@ -20,7 +20,7 @@ from .video import BedsideDecoder
 
 STYLE = '''
 QMainWindow, QWidget#workspace { background: #f1f5f9; color: #172b45; }
-QWidget { font-family: "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; }
+QWidget { font-family: "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; color: #172b45; }
 QFrame#top { background: white; border-bottom: 1px solid #e2e8f0; }
 QFrame#card { background: white; border: 1px solid #dce5ef; border-radius: 12px; }
 QLabel#brand { font-size: 21px; font-weight: 650; color: #15375e; }
@@ -374,6 +374,7 @@ class BedsideWindow(QMainWindow):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.wall = QWidget()
+        self.wall.setObjectName('workspace')
         self.grid = QGridLayout(self.wall)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setSpacing(14)
