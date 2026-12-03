@@ -1,0 +1,100 @@
+name: Publish BedsideMonitor trial
+on:
+  workflow_dispatch:
+  push:
+    tags: ['bedside-v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: Windows11-x64
+            architecture: x64
+            spec: BedsideMonitor-windows.spec
+          - os: macos-14
+            target: macOS-AppleSilicon
+            architecture: arm64
+            spec: BedsideMonitor.spec
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          architecture: ${{ matrix.architecture }}
+          cache: pip
+          cache-dependency-path: |
+            requirements-bedside.txt
+            packaging/requirements-build.txt
+      - name: Install independent bedside runtime
+        run: python -m pip install -r requirements-bedside.txt -r packaging/requirements-build.txt
+      - name: Run full regression suite
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONIOENCODING: utf-8
+        run: python -m unittest discover -s tests -v
+      - name: Build independent application
+        run: python -m PyInstaller --noconfirm --clean --distpath dist-bedside --workpath build-bedside packaging/${{ matrix.spec }}
+      - name: Check Windows bundle
+        if: runner.os == 'Windows'
+        run: |
+          python packaging/verify-windows-exe.py dist-bedside/BedsideMonitor.exe
+          python packaging/smoke-windows-exe.py dist-bedside/BedsideMonitor.exe
+      - name: Check macOS bundle
+        if: runner.os == 'macOS'
+        run: |
+          codesign --verify --deep --strict 'dist-bedside/Bedside Monitor.app'
+          lipo 'dist-bedside/Bedside Monitor.app/Contents/MacOS/BedsideMonitor' -verify_arch arm64
+          python packaging/smoke-windows-exe.py 'dist-bedside/Bedside Monitor.app/Contents/MacOS/BedsideMonitor'
+      - name: Prepare trial download with provenance
+        run: python packaging/prepare-bedside-release.py --target ${{ matrix.target }} --input dist-bedside --output release-files
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: BedsideMonitor-${{ matrix.target }}
+          path: release-files/*
+          if-no-files-found: error
+          retention-days: 14
+  release:
+    if: startsWith(github.ref, 'refs/tags/bedside-v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: BedsideMonitor-*
+          path: release-files
+          merge-multiple: true
+      - name: Verify both artifacts before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          folder = Path('release-files')
+          manifests = [json.loads(p.read_text()) for p in folder.glob('*.json')]
+          assert len(manifests) == 2
+          assert {m['target'] for m in manifests} == {'Windows11-x64', 'macOS-AppleSilicon'}
+          lines = []
+          for m in manifests:
+              assert m['product'] == 'BedsideMonitor' and m['commit'] == os.environ['GITHUB_SHA']
+              assert 'bedside-v' + m['version'] == os.environ['GITHUB_REF_NAME']
+              assert Path(m['file']).name == m['file']
+              assert hashlib.sha256((folder / m['file']).read_bytes()).hexdigest() == m['sha256']
+              lines.append(m['sha256'] + '  ' + m['file'])
+          (folder / 'SHA256SUMS.txt').write_text('\n'.join(sorted(lines)) + '\n')
+          PY
+          gh release create "$GITHUB_REF_NAME" release-files/* --verify-tag --prerelease --latest=false --title "BedsideMonitor $GITHUB_REF_NAME · 受控试用版" --notes-file packaging/bedside-release-notes.txt
