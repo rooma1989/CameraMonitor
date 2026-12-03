@@ -168,7 +168,10 @@ class MonitorFeatures(unittest.TestCase):
     surface=tile.player.surface
     self.assertAlmostEqual(surface.height(),surface.width()*9/16,delta=1)
     sizes.append(surface.size())
-   self.assertEqual(sizes[0],sizes[1])
+   # Pixel-aligned cell edges may round adjacent widths/heights differently.
+   # Keep the existing per-surface 16:9 check above and allow only one pixel.
+   self.assertAlmostEqual(sizes[0].width(),sizes[1].width(),delta=1)
+   self.assertAlmostEqual(sizes[0].height(),sizes[1].height(),delta=1)
   first=w.wall.tiles[0]
   QTest.mouseClick(first.player.surface,Qt.MouseButton.LeftButton)
   self.assertIs(w.wall.focused_tile,first);self.assertEqual(len(w.wall.placeholders),0)
@@ -183,6 +186,31 @@ class MonitorFeatures(unittest.TestCase):
   self.assertEqual(again.wall.organization_input.text(),'<阳光养老院>')
   w.wall.organization_input.clear();w.wall.save_organization()
   self.assertFalse(w.wall.organization_header.isVisible())
+
+ def test_equal_grid_pixel_rounding_keeps_ratio_bounds_and_adjacency(self):
+  from camera_monitor.wall_layout import wall_rectangles
+  rects=wall_rectangles(9,1000,800,featured=False)
+  self.assertEqual(len(rects),9)
+  self.assertEqual([r[2] for r in rects[:3]],[333,334,333])
+  self.assertLessEqual(max(r[2] for r in rects)-min(r[2] for r in rects),1)
+  self.assertLessEqual(max(r[3] for r in rects)-min(r[3] for r in rects),1)
+  for x,y,width,height in rects:
+   self.assertAlmostEqual(height,width*9/16,delta=1)
+   self.assertGreaterEqual(x,0);self.assertGreaterEqual(y,0)
+   self.assertLessEqual(x+width,1000);self.assertLessEqual(y+height,800)
+  for row in range(3):
+   cells=rects[row*3:(row+1)*3]
+   self.assertEqual(cells[0][0],0)
+   self.assertEqual(cells[-1][0]+cells[-1][2],1000)
+   for left,right in zip(cells,cells[1:]):
+    self.assertEqual(left[0]+left[2],right[0])
+  for row in range(2):
+   for column in range(3):
+    above,below=rects[row*3+column],rects[(row+1)*3+column]
+    self.assertEqual(above[1]+above[3],below[1])
+  for i,(x,y,width,height) in enumerate(rects):
+   for x2,y2,width2,height2 in rects[i+1:]:
+    self.assertFalse(min(x+width,x2+width2)>max(x,x2) and min(y+height,y2+height2)>max(y,y2))
 
  def test_featured_can_be_selected_again_after_equal_layout(self):
   w=self.window();w.wall.featured.activate_index(0)
