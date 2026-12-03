@@ -15,7 +15,7 @@ jobs:
             target: Windows11-x64
             architecture: x64
             spec: BedsideMonitor-windows.spec
-          - os: macos-14
+          - os: macos-15
             target: macOS-AppleSilicon
             architecture: arm64
             spec: BedsideMonitor.spec
@@ -82,7 +82,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python - <<'PY'
-          import hashlib, json, os
+          import hashlib, json, os, re
           from pathlib import Path
           folder = Path('release-files')
           manifests = [json.loads(p.read_text()) for p in folder.glob('*.json')]
@@ -91,7 +91,7 @@ jobs:
           lines = []
           for m in manifests:
               assert m['product'] == 'BedsideMonitor' and m['commit'] == os.environ['GITHUB_SHA']
-              assert 'bedside-v' + m['version'] == os.environ['GITHUB_REF_NAME']
+              assert re.fullmatch(r'bedside-v' + re.escape(m['version']) + r'(?:-trial\.[1-9][0-9]*)?', os.environ['GITHUB_REF_NAME'])
               assert Path(m['file']).name == m['file']
               assert hashlib.sha256((folder / m['file']).read_bytes()).hexdigest() == m['sha256']
               lines.append(m['sha256'] + '  ' + m['file'])

@@ -20,7 +20,7 @@ version = re.search(r"__version__\s*=\s*'([^']+)'", (root / 'bedside_monitor/__i
 commit = os.environ.get('GITHUB_SHA') or subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
 assert re.fullmatch(r'[0-9a-f]{40}', commit)
 if os.environ.get('GITHUB_REF', '').startswith('refs/tags/'):
-    assert os.environ['GITHUB_REF_NAME'] == 'bedside-v' + version
+    assert re.fullmatch(r'bedside-v' + re.escape(version) + r'(?:-trial\.[1-9][0-9]*)?', os.environ['GITHUB_REF_NAME'])
 args.output.mkdir(parents=True, exist_ok=True)
 archive = args.output / f'BedsideMonitor-{args.target}-v{version}.zip'
 with tempfile.TemporaryDirectory(prefix='bedside-release-') as folder:
