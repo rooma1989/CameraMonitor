@@ -230,3 +230,26 @@ class WindowAttentionTests(unittest.TestCase):
         self.assertEqual(loaded.types, set())
         self.send(snapshot(10, event('bed_band', type='alarmLeftBed')))
         self.assertIsNone(w.focus_bed)
+
+    def test_heartbeat_does_not_replace_video_selection_with_old_sidebar_selection(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger()
+        w.bed_list.setCurrentRow(0)
+        QTest.mouseClick(w.tiles[8].surface, Qt.MouseButton.LeftButton); APP.processEvents()
+        self.assertTrue(w.tiles[8].want_audio)
+        self.controller._emit_claims(); APP.processEvents()
+        self.assertEqual(w.selected_bed, 11)
+        self.assertFalse(w.tiles[7].want_audio); self.assertTrue(w.tiles[8].want_audio)
+
+    def test_manual_mute_persists_for_same_bed_after_credentials_rotate(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger(); w.select_bed(10)
+        w.toggle_listen(7); APP.processEvents(); self.assertFalse(w.tiles[7].want_audio)
+        self.controller._claims([claim(revision='b'*32, password='NewP1234NewP5678')])
+        APP.processEvents(); self.assertFalse(w.tiles[7].want_audio)
+
+    def test_muting_auto_focus_does_not_replace_previously_manual_selection(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger(); w.select_bed(11)
+        w.call_auto_action.trigger(); self.send(snapshot(10, event()))
+        w.toggle_listen(7); APP.processEvents(); self.assertFalse(w.tiles[7].want_audio)
+        self.send(snapshot(10))
+        self.assertEqual(w.selected_bed, 11)
+        self.assertTrue(w.tiles[8].want_audio); self.assertFalse(w.tiles[7].want_audio)

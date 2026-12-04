@@ -405,6 +405,8 @@ class BedsideWindow(QMainWindow):
         self.manual_focus_bed = None
         self.selected_bed = None
         self.audio_policy_key = None
+        self.audio_target_cid = None
+        self.manually_muted_cid = None
         self.saved_scroll = 0
         self.avatar_cache = AvatarCache(self)
         self.avatar_cache.updated.connect(self.repaint_beds)
@@ -824,7 +826,7 @@ class BedsideWindow(QMainWindow):
             self.checked_beds.add(bid)
         else:
             self.checked_beds.discard(bid)
-        self.selection_changed(self.bed_list.currentItem())
+        self.selection_changed(self.bed_list.currentItem(), from_user=False)
 
     def refresh_beds(self):
         self.refresh_button.setEnabled(False)
@@ -936,15 +938,15 @@ class BedsideWindow(QMainWindow):
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.bed_list.addItem(item)
         self.bed_list.blockSignals(False)
-        self.selection_changed(self.bed_list.currentItem())
+        self.selection_changed(self.bed_list.currentItem(), from_user=False)
 
     def repaint_beds(self, _url):
         if not self.quitting:
             self.bed_list.viewport().update()
 
-    def selection_changed(self, current, previous=None):
+    def selection_changed(self, current, previous=None, *, from_user=True):
         bed = current.data(Qt.ItemDataRole.UserRole) if current else None
-        if bed:
+        if bed and from_user:
             self.select_bed(int(bed['bed_id']))
         count = len(self.checked_beds)
         if not count and bed and self.bed_state(bed) == 'free':
@@ -995,7 +997,10 @@ class BedsideWindow(QMainWindow):
                 other.set_listening(False)
         target.set_listening(enabled)
         if self.attention.default_audio:
-            self.selected_bed = int(target.claim['bed_id'])
+            if self.focus_bed is None:
+                self.selected_bed = int(target.claim['bed_id'])
+            self.audio_target_cid = target.cid
+            self.manually_muted_cid = None if enabled else target.cid
             self.audio_policy_key = self.audio_target_key()
 
     def attention_action(self, text, name):
@@ -1040,6 +1045,9 @@ class BedsideWindow(QMainWindow):
         if not self.attention.default_audio or self.quitting or self.session_ending:
             return
         key = self.audio_target_key()
+        if key[0] != self.audio_target_cid:
+            self.audio_target_cid = key[0]
+            self.manually_muted_cid = None
         if key == self.audio_policy_key:
             return
         self.audio_policy_key = key
@@ -1048,7 +1056,7 @@ class BedsideWindow(QMainWindow):
             if tile.cid != key[0]:
                 tile.set_listening(False)
         if key[0] in self.tiles:
-            self.tiles[key[0]].set_listening(True)
+            self.tiles[key[0]].set_listening(key[0] != self.manually_muted_cid)
 
     def update_attention(self):
         owned = {int(t.claim['bed_id']) for t in self.tiles.values()}
