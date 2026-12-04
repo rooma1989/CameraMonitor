@@ -23,6 +23,7 @@ from .audio import AudioOutput
 from .design import colors, stylesheet, icon
 from .widgets import AlarmCard, AlarmList
 from .residents import AvatarCache, BedListDelegate, resident_summary
+from .attention import AttentionPolicy, ALARM_TYPES
 
 
 
@@ -55,9 +56,15 @@ def short_title(bed):
 
 class BedsideSurface(VideoSurface):
     """Scope the shared video palette so it cannot recolor overlay controls."""
+    selected = Signal()
     def __init__(self):
         super().__init__()
         self.setObjectName('bedsideVideo')
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.selected.emit()
+        super().mousePressEvent(event)
 
     def setStyleSheet(self, _style):
         c = colors('dark')
@@ -67,6 +74,8 @@ class BedsideSurface(VideoSurface):
 
 class Tile(QFrame):
     listen_requested = Signal(int)
+    selected = Signal(int)
+    playback_changed = Signal()
     def __init__(self, controller, cid, parent=None, decoder_factory=BedsideDecoder):
         super().__init__(parent)
         self.setObjectName('card')
@@ -89,6 +98,7 @@ class Tile(QFrame):
         layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(0)
         self.surface = BedsideSurface()
+        self.surface.selected.connect(lambda: self.selected.emit(int(self.claim.get('bed_id') or 0)))
         self.surface.setMinimumSize(0, 0)
         self.surface.reset('正在准备视频…')
         layout.addWidget(self.surface, 1)
@@ -328,6 +338,7 @@ class Tile(QFrame):
             self.listen_button.setText('收听')
         self.want_video = not self.want_video
         self.set_claim(self.claim, next((b for b in self.controller.beds if int(b['bed_id']) == int(self.claim['bed_id'])), {}))
+        self.playback_changed.emit()
 
     def stop_video(self):
         if self.want_video:
@@ -388,6 +399,13 @@ class BedsideWindow(QMainWindow):
         self.autostart = autostart or BedsideAutoStart()
         self.decoder_factory = decoder_factory
         self.tiles, self.retired_tiles = {}, []
+        self.attention = AttentionPolicy(settings)
+        self.focus_bed = None
+        self.focus_event_key = None
+        self.manual_focus_bed = None
+        self.selected_bed = None
+        self.audio_policy_key = None
+        self.saved_scroll = 0
         self.avatar_cache = AvatarCache(self)
         self.avatar_cache.updated.connect(self.repaint_beds)
         self.alert_keys = set()
@@ -463,6 +481,18 @@ class BedsideWindow(QMainWindow):
         action.setChecked(self.auto_fullscreen.isChecked())
         action.triggered.connect(self.auto_fullscreen.setChecked)
         self.settings_menu.addAction('全屏密码…', self.password_settings)
+        self.settings_menu.addSeparator()
+        self.call_auto_action = self.attention_action('呼叫时自动放大', 'call_auto')
+        self.sleep_auto_action = self.attention_action('床带报警时自动放大', 'sleep_auto')
+        alarm_types = self.settings_menu.addMenu('自动放大的床带报警类型')
+        self.alarm_type_actions = {}
+        for key, text in ALARM_TYPES.items():
+            action = alarm_types.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(key in self.attention.types)
+            action.toggled.connect(lambda checked, k=key: self.set_alarm_type(k, checked))
+            self.alarm_type_actions[key] = action
+        self.default_audio_action = self.attention_action('默认收听选中床位', 'default_audio')
         self.settings_menu.addSeparator()
         theme_menu = self.settings_menu.addMenu('主题')
         self.theme_group = QActionGroup(self)
@@ -665,6 +695,11 @@ class BedsideWindow(QMainWindow):
         release_all.clicked.connect(self.release_all)
         controls.addWidget(release_all)
         middle.addWidget(toolbar)
+        self.focus_hint = label('', 'subtle')
+        self.focus_hint.setWordWrap(True)
+        self.focus_hint.setContentsMargins(16, 4, 16, 4)
+        self.focus_hint.hide()
+        middle.addWidget(self.focus_hint)
         self.empty = label('从左侧认领床位', 'empty')
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setWordWrap(True)
@@ -909,6 +944,8 @@ class BedsideWindow(QMainWindow):
 
     def selection_changed(self, current, previous=None):
         bed = current.data(Qt.ItemDataRole.UserRole) if current else None
+        if bed:
+            self.select_bed(int(bed['bed_id']))
         count = len(self.checked_beds)
         if not count and bed and self.bed_state(bed) == 'free':
             count = 1
@@ -937,6 +974,8 @@ class BedsideWindow(QMainWindow):
             if cid not in self.tiles:
                 self.tiles[cid] = Tile(self.controller, cid, self.wall, self.decoder_factory)
                 self.tiles[cid].listen_requested.connect(self.toggle_listen)
+                self.tiles[cid].selected.connect(self.select_bed)
+                self.tiles[cid].playback_changed.connect(self.follow_audio)
             bed = next((b for b in self.controller.beds if int(b['bed_id']) == int(claim['bed_id'])), {})
             self.tiles[cid].set_claim(claim, bed)
         self.summary.setText(f'我的监护 · {len(claims)}')
@@ -955,6 +994,95 @@ class BedsideWindow(QMainWindow):
             if other is not target and other.want_audio:
                 other.set_listening(False)
         target.set_listening(enabled)
+        if self.attention.default_audio:
+            self.selected_bed = int(target.claim['bed_id'])
+            self.audio_policy_key = self.audio_target_key()
+
+    def attention_action(self, text, name):
+        action = self.settings_menu.addAction(text)
+        action.setCheckable(True)
+        action.setChecked(getattr(self.attention, name))
+        action.toggled.connect(lambda checked: self.set_attention(name, checked))
+        return action
+
+    def set_attention(self, name, checked):
+        setattr(self.attention, name, checked)
+        self.attention.save(self.settings)
+        if name == 'default_audio':
+            self.audio_policy_key = None
+            if not checked:
+                for tile in self.tiles.values():
+                    tile.set_listening(False)
+        self.update_attention()
+
+    def set_alarm_type(self, key, checked):
+        if checked:
+            self.attention.types.add(key)
+        else:
+            self.attention.types.discard(key)
+        self.attention.save(self.settings)
+        self.update_attention()
+
+    def select_bed(self, bed_id):
+        owned = {int(t.claim['bed_id']) for t in self.tiles.values()}
+        bed_id = bed_id if bed_id in owned else None
+        if bed_id == self.selected_bed:
+            return
+        self.selected_bed = bed_id
+        self.follow_audio()
+
+    def audio_target_key(self):
+        bed_id = self.focus_bed if self.focus_bed is not None else self.selected_bed
+        tile = next((t for t in self.tiles.values() if int(t.claim['bed_id']) == bed_id), None)
+        return (tile.cid, tile.active_url, tile.want_video) if tile else (None, '', False)
+
+    def follow_audio(self):
+        if not self.attention.default_audio or self.quitting or self.session_ending:
+            return
+        key = self.audio_target_key()
+        if key == self.audio_policy_key:
+            return
+        self.audio_policy_key = key
+        # Stop the old output before enabling the new one, including unavailable targets.
+        for tile in self.tiles.values():
+            if tile.cid != key[0]:
+                tile.set_listening(False)
+        if key[0] in self.tiles:
+            self.tiles[key[0]].set_listening(True)
+
+    def update_attention(self):
+        owned = {int(t.claim['bed_id']) for t in self.tiles.values()}
+        if self.selected_bed not in owned:
+            self.selected_bed = None
+        latest = self.attention.latest(self.controller.alerts, owned)
+        key = latest['key'] if latest else None
+        if key != self.focus_event_key or key is None or self.manual_focus_bed not in owned:
+            self.manual_focus_bed = None
+        self.focus_event_key = key
+        new_focus = self.manual_focus_bed if self.manual_focus_bed is not None else latest['bed_id'] if latest else None
+        previous = self.focus_bed
+        if new_focus != previous:
+            if previous is None:
+                self.saved_scroll = self.scroll.verticalScrollBar().value()
+            self.focus_bed = new_focus
+            if new_focus is not None:
+                for tile in self.tiles.values():
+                    if int(tile.claim['bed_id']) == new_focus and not tile.want_video:
+                        tile.toggle_video()
+            self.relayout()
+            if new_focus is None:
+                QTimer.singleShot(0, self.restore_attention_scroll)
+        enabled = self.attention.call_auto or self.attention.sleep_auto
+        legacy = enabled and any('focus_events' not in row for row in self.controller.alerts.values())
+        self.focus_hint.setText('后台尚未提供自动放大所需的报警信息，请更新后台；报警和手动查看仍可使用。'
+            if legacy else '正在查看所选报警画面，新报警到来时自动切换。' if self.manual_focus_bed is not None
+            else '报警画面自动放大中，报警全部解除后恢复原布局。')
+        self.focus_hint.setVisible(legacy or self.focus_bed is not None)
+        self.follow_audio()
+
+    def restore_attention_scroll(self):
+        if self.focus_bed is None and not self.quitting:
+            self.scroll.verticalScrollBar().setValue(self.saved_scroll)
 
     def forget_retired(self, tile):
         if tile in self.retired_tiles:
@@ -966,7 +1094,11 @@ class BedsideWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def relayout(self, *_):
-        count = len(self.tiles)
+        visible = [t for t in self.tiles.values() if self.focus_bed is None or int(t.claim['bed_id']) == self.focus_bed]
+        for tile in self.tiles.values():
+            self.grid.removeWidget(tile)
+            tile.setVisible(tile in visible)
+        count = len(visible)
         choice = self.columns.currentText() or '自动'
         self.settings.setValue('columns', choice)
         if choice == '自动':
@@ -983,6 +1115,8 @@ class BedsideWindow(QMainWindow):
             columns = max(1, min(int(choice), count or 1))
         for n, button in self.column_buttons.items():
             button.setChecked(n == columns)
+            button.setEnabled(self.focus_bed is None)
+        self.auto_layout_action.setEnabled(self.focus_bed is None)
         self.auto_layout_action.setChecked(choice == '自动')
         rows = (count + columns - 1) // columns
         for row in range(self.grid.rowCount()):
@@ -992,7 +1126,7 @@ class BedsideWindow(QMainWindow):
         tile_width = max(1, (self.scroll.viewport().width() - 24 - (columns - 1) * 8) / columns)
         tile_height = round((tile_width - 2) * 9 / 16) + 2
         self.grid.setAlignment(Qt.AlignmentFlag.AlignTop if count > 1 else Qt.AlignmentFlag(0))
-        for index, tile in enumerate(self.tiles.values()):
+        for index, tile in enumerate(visible):
             self.grid.addWidget(tile, index // columns, index % columns)
             if count > 1:
                 tile.setFixedHeight(tile_height)
@@ -1029,14 +1163,19 @@ class BedsideWindow(QMainWindow):
         for tile in self.tiles.values():
             bid = int(tile.claim['bed_id'])
             tile.set_alarm(bid in alarming_beds, alarming_beds.get(bid, ''))
+        self.update_attention()
 
     def open_alarm(self, item):
         self.open_alarm_bed(item.data(Qt.ItemDataRole.UserRole))
 
     def open_alarm_bed(self, bed_id):
         bed_id = int(bed_id)
+        self.select_bed(bed_id)
         for tile in self.tiles.values():
             if int(tile.claim['bed_id']) == bed_id:
+                if self.focus_bed is not None and self.focus_bed != bed_id:
+                    self.manual_focus_bed = bed_id
+                    self.update_attention()
                 if not tile.want_video:
                     tile.toggle_video()
                 self.scroll.ensureWidgetVisible(tile)

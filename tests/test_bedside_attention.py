@@ -1,0 +1,232 @@
+"""报警聚焦与音频跟随，真实策略及 Qt 窗口行为回归。"""
+import tempfile
+import unittest
+from PySide6.QtCore import QSettings, Qt, QObject, Signal
+from PySide6.QtTest import QTest
+from bedside_monitor.attention import AttentionPolicy, ALARM_TYPES
+import test_bedside_ui as fixtures
+from unittest.mock import patch
+from test_bedside_monitor import claim
+APP = fixtures.APP
+
+
+class TestAudioOutput(QObject):
+    error = Signal(str)
+    last_error = ''
+    def start(self): return True
+    def stop(self): pass
+
+
+def event(kind='call', event_id=1, occurred_at=100, type=''):
+    return dict(kind=kind, event_id=event_id, occurred_at=occurred_at, type=type)
+
+
+def snapshot(bed_id, *events):
+    return dict(bed_id=bed_id, focus_events=list(events), call=dict(show=bool(events), record_id=1))
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory(); self.addCleanup(self.folder.cleanup)
+        self.settings = QSettings(self.folder.name+'/prefs.ini', QSettings.Format.IniFormat)
+        self.p = AttentionPolicy(self.settings)
+
+    def test_existing_user_defaults_preserve_grid_and_mute(self):
+        rows = {10: snapshot(10, event()), 11: snapshot(11, event('bed_band', type='alarmLeftBed'))}
+        self.assertIsNone(self.p.latest(rows, {10, 11}))
+        self.assertFalse(self.p.default_audio)
+        self.assertEqual(set(self.p.types), set(ALARM_TYPES))
+
+    def test_type_filter_does_not_mutate_alarm_snapshot(self):
+        self.p.sleep_auto = True; self.p.types = {'alarmLeftBed'}
+        rows = {10: snapshot(10, event('bed_band', 10, 200, 'alarmSitup')),
+                11: snapshot(11, event('bed_band', 11, 100, 'alarmLeftBed'))}
+        self.assertEqual(self.p.latest(rows, {10, 11})['bed_id'], 11)
+        self.assertEqual(len(rows[10]['focus_events']), 1)
+
+    def test_latest_uses_server_time_then_stable_identity_and_owned_beds(self):
+        self.p.call_auto = True
+        rows = {10: snapshot(10, event('call', 500, 100)), 11: snapshot(11, event('room_call', 1, 200)),
+                12: snapshot(12, event('call', 800, 300))}
+        self.assertEqual(self.p.latest(rows, {10, 11})['bed_id'], 11)
+        self.assertEqual(self.p.latest(dict(reversed(list(rows.items()))), {10, 11})['bed_id'], 11)
+        rows[11]['focus_events'] = []
+        self.assertEqual(self.p.latest(rows, {10, 11})['bed_id'], 10)
+        self.assertIsNone(self.p.latest(rows, set()))
+
+    def test_settings_roundtrip_preserves_empty_type_selection(self):
+        self.p.call_auto = self.p.sleep_auto = self.p.default_audio = True
+        self.p.types = set(); self.p.save(self.settings)
+        loaded = AttentionPolicy(self.settings)
+        self.assertTrue(loaded.call_auto and loaded.sleep_auto and loaded.default_audio)
+        self.assertEqual(loaded.types, set())
+
+    def test_legacy_and_malformed_events_never_guess_alarm_type_or_time(self):
+        self.p.call_auto = self.p.sleep_auto = True
+        for raw in (None, 'bad', {}, [None, 'bad', event(occurred_at=None), event(event_id=0),
+                                         event('bed_band', type='unknown'), event('bed_band', type=[]), event(kind='unknown')]):
+            self.assertIsNone(self.p.latest({10: dict(focus_events=raw)}, {10}))
+
+
+class WindowAttentionTests(unittest.TestCase):
+    def setUp(self):
+        # Device output is external; the real Tile/decoder lifecycle and policy stay live.
+        self.audio_patch = patch('bedside_monitor.app.AudioOutput', TestAudioOutput)
+        self.audio_patch.start(); self.addCleanup(self.audio_patch.stop)
+        fixtures.UiContracts.setUp(self)
+    cleanup = fixtures.UiContracts.cleanup
+
+    def playable(self):
+        self.controller._claims([claim(), claim(id=8, claim_id=8, bed_id=11)], replace=True)
+        APP.processEvents()
+
+    def send(self, *rows):
+        self.controller._alerts(list(rows), replace=True)
+        APP.processEvents()
+
+    def test_actions_default_off_and_alarm_types_all_checked(self):
+        w = self.window
+        self.assertFalse(w.call_auto_action.isChecked())
+        self.assertFalse(w.sleep_auto_action.isChecked())
+        self.assertFalse(w.default_audio_action.isChecked())
+        self.assertTrue(all(a.isChecked() for a in w.alarm_type_actions.values()))
+        self.send(snapshot(10, event()))
+        self.assertFalse(any(t.isHidden() for t in w.tiles.values()))
+        self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+
+    def test_latest_alarm_focus_clear_fallback_and_original_columns(self):
+        w = self.window; w.columns.setCurrentIndex(2)
+        w.call_auto_action.trigger()
+        self.send(snapshot(10, event()), snapshot(11, event('room_call', 2, 200)))
+        self.assertEqual(w.focus_bed, 11)
+        self.assertTrue(w.tiles[7].isHidden()); self.assertFalse(w.tiles[8].isHidden())
+        self.assertEqual(w.settings.value('columns'), '2')
+        self.send(snapshot(10, event()), snapshot(11))
+        self.assertEqual(w.focus_bed, 10)
+        self.send(snapshot(10), snapshot(11))
+        self.assertIsNone(w.focus_bed)
+        self.assertFalse(any(t.isHidden() for t in w.tiles.values()))
+        self.assertEqual(w.columns.currentText(), '2')
+
+    def test_unchecked_type_stays_in_alarm_panel_without_focusing(self):
+        w = self.window; w.sleep_auto_action.trigger()
+        w.alarm_type_actions['alarmSitup'].trigger()
+        row = snapshot(10, event('bed_band', type='alarmSitup'))
+        row.pop('call'); row['bed_band'] = dict(show=True, alarm_id=1, alarm_short_name='坐起')
+        self.send(row)
+        self.assertEqual(w.alarm_list.count(), 1); self.assertIsNone(w.focus_bed)
+
+    def test_default_sound_follows_selection_then_focus_and_restores_selection(self):
+        self.playable(); w = self.window
+        w.default_audio_action.trigger()
+        self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+        QTest.mouseClick(w.tiles[7].surface, Qt.MouseButton.LeftButton)
+        APP.processEvents(); self.assertTrue(w.tiles[7].want_audio)
+        w.call_auto_action.trigger()
+        self.send(snapshot(11, event()))
+        self.assertFalse(w.tiles[7].want_audio); self.assertTrue(w.tiles[8].want_audio)
+        self.send(snapshot(11))
+        self.assertTrue(w.tiles[7].want_audio); self.assertFalse(w.tiles[8].want_audio)
+        w.default_audio_action.trigger()
+        self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+
+    def test_manual_mute_and_audio_failure_survive_repeated_refresh(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger()
+        w.select_bed(10); APP.processEvents()
+        w.toggle_listen(7); APP.processEvents()
+        self.assertFalse(w.tiles[7].want_audio)
+        for _ in range(3): self.controller._emit_claims(); APP.processEvents()
+        self.assertFalse(w.tiles[7].want_audio)
+        w.toggle_listen(7); APP.processEvents(); self.assertTrue(w.tiles[7].want_audio)
+        w.tiles[7].audio_state('unavailable'); APP.processEvents()
+        for _ in range(3): self.controller._emit_claims(); APP.processEvents()
+        self.assertFalse(w.tiles[7].want_audio)
+
+    def test_release_target_stops_focus_and_audio(self):
+        self.playable(); w = self.window
+        w.call_auto_action.trigger(); w.default_audio_action.trigger()
+        self.send(snapshot(10, event()))
+        self.assertTrue(w.tiles[7].want_audio)
+        old = w.tiles[7]
+        self.controller._claims([claim(id=8, claim_id=8, bed_id=11)], replace=True)
+        APP.processEvents()
+        self.assertFalse(old.want_audio); self.assertIsNone(w.focus_bed)
+        self.assertFalse(w.tiles[8].want_audio)
+
+    def test_repeat_snapshot_does_not_restart_listening_decoder(self):
+        self.playable(); w = self.window
+        w.call_auto_action.trigger(); w.default_audio_action.trigger()
+        row = snapshot(10, event()); self.send(row)
+        APP.processEvents(); decoder = w.tiles[7].decoder
+        for _ in range(4): self.send(row)
+        self.assertIs(w.tiles[7].decoder, decoder)
+
+    def test_legacy_backend_explains_auto_focus_and_preserves_alarm(self):
+        w = self.window; w.call_auto_action.trigger()
+        self.send(dict(bed_id=10, call=dict(show=True, record_id=7)))
+        self.assertEqual(w.alarm_list.count(), 1); self.assertIsNone(w.focus_bed)
+        self.assertFalse(w.focus_hint.isHidden()); self.assertIn('后台', w.focus_hint.text())
+
+    def test_click_other_alarm_can_show_it_without_repeated_snapshot_stealing_focus(self):
+        w = self.window; w.call_auto_action.trigger()
+        self.send(snapshot(10, event()), snapshot(11, event('call', 2, 200)))
+        w.open_alarm_bed(10); APP.processEvents()
+        self.assertEqual(w.focus_bed, 10); self.assertFalse(w.tiles[7].isHidden())
+        self.send(snapshot(10, event()), snapshot(11, event('call', 2, 200)))
+        self.assertEqual(w.focus_bed, 10)
+        self.send(snapshot(10, event()), snapshot(11, event('call', 3, 300)))
+        self.assertEqual(w.focus_bed, 11)
+
+    def test_stop_focused_video_does_not_reopen_on_refresh_but_play_resumes_sound(self):
+        self.playable(); w = self.window
+        w.call_auto_action.trigger(); w.default_audio_action.trigger()
+        self.send(snapshot(10, event())); w.tiles[7].toggle_video(); APP.processEvents()
+        self.send(snapshot(10, event()))
+        self.assertFalse(w.tiles[7].want_video or w.tiles[7].want_audio)
+        w.tiles[7].toggle_video(); APP.processEvents()
+        self.assertTrue(w.tiles[7].want_video and w.tiles[7].want_audio)
+
+    def test_focus_survives_theme_and_resize_then_restores_original_grid(self):
+        w = self.window; w.columns.setCurrentIndex(2); w.call_auto_action.trigger()
+        self.send(snapshot(10, event()))
+        for theme in ('dark', 'light'):
+            w.apply_theme(theme)
+            for width in (1024, 1280, 1920):
+                w.resize(width, 820); APP.processEvents(); w.relayout()
+                self.assertFalse(w.tiles[7].isHidden()); self.assertTrue(w.tiles[8].isHidden())
+                self.assertGreater(w.tiles[7].width(), 200)
+                self.assertFalse(any(b.isEnabled() for b in w.column_buttons.values()))
+        self.send(snapshot(10))
+        self.assertTrue(all(b.isEnabled() for b in w.column_buttons.values()))
+        self.assertEqual(w.columns.currentText(), '2')
+
+    def test_follow_audio_left_selection_and_unclaimed_selection_mutes(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger()
+        w.bed_list.setCurrentRow(0); APP.processEvents()
+        self.assertTrue(w.tiles[7].want_audio)
+        w.bed_list.setCurrentRow(1); APP.processEvents()
+        self.assertFalse(w.tiles[7].want_audio); self.assertTrue(w.tiles[8].want_audio)
+        w.bed_list.setCurrentRow(2); APP.processEvents()
+        self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+
+    def test_scroll_position_restores_after_last_alarm_clears(self):
+        w = self.window
+        rows = [claim(id=7+i, claim_id=7+i, bed_id=10+i) for i in range(6)]
+        self.controller._claims(rows, replace=True)
+        w.columns.setCurrentIndex(1); APP.processEvents(); w.relayout(); APP.processEvents()
+        bar = w.scroll.verticalScrollBar()
+        bar.setValue(300); self.assertEqual(bar.value(), 300)
+        w.call_auto_action.trigger(); self.send(snapshot(10, event()))
+        self.send(snapshot(10))
+        for _ in range(4): APP.processEvents()
+        self.assertEqual(bar.value(), 300)
+
+    def test_menu_preferences_persist_and_empty_selection_keeps_sleep_auto_idle(self):
+        w = self.window
+        w.call_auto_action.trigger(); w.sleep_auto_action.trigger(); w.default_audio_action.trigger()
+        for action in w.alarm_type_actions.values(): action.trigger()
+        loaded = AttentionPolicy(w.settings)
+        self.assertTrue(loaded.call_auto and loaded.sleep_auto and loaded.default_audio)
+        self.assertEqual(loaded.types, set())
+        self.send(snapshot(10, event('bed_band', type='alarmLeftBed')))
+        self.assertIsNone(w.focus_bed)
