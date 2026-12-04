@@ -123,7 +123,7 @@ class AvatarTests(unittest.TestCase):
         original = QImageReader.read
         def slow_read(reader):
             threads.append(threading.get_ident()); started.set()
-            release.wait(.35)
+            release.wait(3)
             return original(reader)
         timer = QTimer(); timer.setInterval(10); timer.timeout.connect(lambda: ticks.append(1))
         timer.start()
@@ -136,12 +136,15 @@ class AvatarTests(unittest.TestCase):
                 while not started.is_set() and time.monotonic() < deadline: QTest.qWait(5)
                 self.assertTrue(started.is_set())
                 self.assertNotEqual(threads[0], gui_thread, 'Image decoding must not block the GUI/heartbeat thread')
-                QTest.qWait(70)
-                self.assertGreaterEqual(len(ticks), 3)
+                # Wait for observed ticks, not a 70ms wall-clock deadline on a busy CI host.
+                self.wait_for(lambda: len(ticks) >= 3)
+                self.assertNotIn(url, self.cache.images, 'The test decoder must still be blocked')
                 self.cache.clear(); release.set(); QTest.qWait(50)
                 self.assertNotIn(url, self.cache.images)
         finally:
             release.set(); timer.stop()
+            self.cache.decode_pool.waitForDone(1000)
+            APP.processEvents()
 
 
 class ResidentUiTests(unittest.TestCase):
