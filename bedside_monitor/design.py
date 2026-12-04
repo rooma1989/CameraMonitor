@@ -61,6 +61,10 @@ QPushButton#primary:disabled { background: %(bg-300)s; color: %(ink-muted)s; bor
 QPushButton#danger { background: transparent; color: %(danger-ink)s; }
 QPushButton#ghost, QToolButton#ghost { background: transparent; border: 1px solid transparent; color: %(ink-muted)s; }
 QPushButton#ghost:hover, QToolButton#ghost:hover { background: %(bg-200)s; }
+QToolButton::menu-indicator { subcontrol-origin: padding; subcontrol-position: right center; right: 5px; width: 10px; height: 6px; }
+QToolButton[menuRole="settings"] { padding: 0; }
+QToolButton[menuRole="settings"]::menu-indicator { image: none; width: 0; height: 0; }
+QToolButton[menuRole="account"] { padding-right: 20px; }
 QPushButton#segmentButton { background: transparent; border: none; padding: 2px 6px; min-width: 20px; min-height: 22px; color: %(ink-muted)s; }
 QPushButton#segmentButton:checked { background: %(bg-300)s; color: %(ink)s; }
 QPushButton#chip { background: transparent; border: 1px solid %(line-strong)s; border-radius: 13px; padding: 2px 8px; font-size: 12px; }
@@ -71,6 +75,7 @@ QListWidget::item { border-radius: 6px; padding: 10px 8px; }
 QListWidget::item:hover { background: %(bg-200)s; }
 QListWidget::item:selected { background: %(accent-soft)s; color: %(accent-ink)s; }
 QListWidget::item:disabled { color: %(ink-subtle)s; }
+QListWidget#alarmList { padding: 0; }
 QListWidget#alarmList::item { padding: 0; margin-bottom: 8px; }
 QListWidget::indicator { width: 16px; height: 16px; border: 1px solid %(line-strong)s; border-radius: 4px; }
 QListWidget::indicator:checked { background: %(accent)s; }

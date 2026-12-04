@@ -21,6 +21,8 @@ from .sync import Controller
 from .video import BedsideDecoder
 from .audio import AudioOutput
 from .design import colors, stylesheet, icon
+from .widgets import AlarmCard, AlarmList
+from .residents import AvatarCache, BedListDelegate, resident_summary
 
 
 
@@ -386,6 +388,8 @@ class BedsideWindow(QMainWindow):
         self.autostart = autostart or BedsideAutoStart()
         self.decoder_factory = decoder_factory
         self.tiles, self.retired_tiles = {}, []
+        self.avatar_cache = AvatarCache(self)
+        self.avatar_cache.updated.connect(self.repaint_beds)
         self.alert_keys = set()
         self.close_allowed = False
         self.quitting = False
@@ -432,6 +436,7 @@ class BedsideWindow(QMainWindow):
         bar.addWidget(self.fullscreen)
         self.settings_button = QToolButton()
         self.settings_button.setObjectName('ghost')
+        self.settings_button.setProperty('menuRole', 'settings')
         self.settings_button.setFixedSize(36, 36)
         self.settings_button.setToolTip('设置')
         self.settings_button.setAccessibleName('设置')
@@ -472,6 +477,8 @@ class BedsideWindow(QMainWindow):
         self.account_button = QToolButton()
         self.account_button.setText('工作站')
         self.account_button.setObjectName('ghost')
+        self.account_button.setProperty('menuRole', 'account')
+        self.account_button.setFixedHeight(32)
         self.account_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.account_button.setToolTip('工作站与授权码')
         self.account_menu = QMenu(self)
@@ -590,6 +597,7 @@ class BedsideWindow(QMainWindow):
             self.filter_buttons[key] = button
         side.addLayout(chips)
         self.bed_list = QListWidget()
+        self.bed_list.setItemDelegate(BedListDelegate(self.avatar_cache, lambda: self.theme, self.bed_list))
         self.bed_list.itemDoubleClicked.connect(self.claim_selected)
         self.bed_list.currentItemChanged.connect(self.selection_changed)
         self.bed_list.itemChanged.connect(self.bed_checked)
@@ -694,8 +702,7 @@ class BedsideWindow(QMainWindow):
         self.alarm_empty = label('暂无报警', 'subtle')
         self.alarm_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         right.addWidget(self.alarm_empty)
-        self.alarm_list = QListWidget()
-        self.alarm_list.setObjectName('alarmList')
+        self.alarm_list = AlarmList()
         self.alarm_list.itemClicked.connect(self.open_alarm)
         right.addWidget(self.alarm_list, 1)
         hint = label('仅显示本站认领床位的报警。点击报警可定位到对应画面。', 'subtle')
@@ -803,6 +810,7 @@ class BedsideWindow(QMainWindow):
         self.login_button.setText('正在连接…' if busy else '登录工作站')
 
     def session_changed(self, profile):
+        self.avatar_cache.clear()
         self.pages.setCurrentIndex(1 if profile is not None else 0)
         if profile is not None:
             self.code.clear()
@@ -847,6 +855,7 @@ class BedsideWindow(QMainWindow):
         return 'other' if state == 'other' else 'free'
 
     def render_beds(self):
+        self.avatar_cache.set_beds(self.controller.beds)
         selected = self.bed_list.currentItem()
         selected_id = (selected.data(Qt.ItemDataRole.UserRole) or {}).get('bed_id') if selected else None
         self.bed_list.blockSignals(True)
@@ -862,7 +871,8 @@ class BedsideWindow(QMainWindow):
             return tuple((0, int(v)) if v.isdigit() else (1, v.casefold()) for v in re.split(r'(\d+)', text))
         beds = sorted(self.controller.beds, key=lambda b: ({'mine': 0, 'free': 1, 'other': 2}[self.bed_state(b)], natural(title(b))))
         for bed in beds:
-            name, person, state = title(bed), resident(bed), self.bed_state(bed)
+            info = resident_summary(bed)
+            name, person, state = title(bed), info['name'], self.bed_state(bed)
             if query and query not in (name + person).casefold():
                 continue
             if self.bed_filter != 'all' and state != self.bed_filter:
@@ -871,9 +881,12 @@ class BedsideWindow(QMainWindow):
             status = '本站' if state == 'mine' else ('已认领 · ' + str(claim.get('profile_name') or '其他工作站') if isinstance(claim, dict) else '其他工作站') if state == 'other' else '未认领'
             if state == 'mine':
                 status += ' · 在线' if (bed.get('device') or {}).get('online') else ' · 离线'
-            item = QListWidgetItem(f'{name}\n{person}\n{status}')
+            text = f"{name}\n{person} · {info['demographics']}\n{info['care']}\n{status}"
+            item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, bed)
-            item.setToolTip(name + '\n' + person + '\n' + status)
+            item.setData(int(Qt.ItemDataRole.UserRole) + 1, status)
+            item.setData(int(Qt.ItemDataRole.UserRole) + 3, state)
+            item.setToolTip(text)
             if state == 'free':
                 item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
                 item.setCheckState(Qt.CheckState.Checked if int(bed['bed_id']) in self.checked_beds else Qt.CheckState.Unchecked)
@@ -889,6 +902,10 @@ class BedsideWindow(QMainWindow):
             self.bed_list.addItem(item)
         self.bed_list.blockSignals(False)
         self.selection_changed(self.bed_list.currentItem())
+
+    def repaint_beds(self, _url):
+        if not self.quitting:
+            self.bed_list.viewport().update()
 
     def selection_changed(self, current, previous=None):
         bed = current.data(Qt.ItemDataRole.UserRole) if current else None
@@ -999,34 +1016,9 @@ class BedsideWindow(QMainWindow):
             for alert in alert_entries(snapshot):
                 keys.add((bed_id, alert['key']))
                 alarming_beds[int(bed_id)] = alert['label']
-                item = QListWidgetItem()
-                item.setData(Qt.ItemDataRole.UserRole, bed_id)
-                frame = QFrame()
-                frame.setObjectName('alarmItem')
-                content = QVBoxLayout(frame)
-                content.setContentsMargins(12, 12, 12, 12)
-                content.setSpacing(6)
-                heading = label(alert['label'], 'alarmTitle')
-                heading.setWordWrap(True)
-                heading_row = QHBoxLayout()
-                glyph = label('', 'alarmGlyph')
-                glyph.setFixedSize(32, 32)
-                glyph.setPixmap(icon('bell', '#ffffff', 20).pixmap(20, 20))
-                glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                heading_row.addWidget(glyph)
-                heading_row.addWidget(heading, 1)
-                content.addLayout(heading_row)
-                location = label(title(bed))
-                location.setWordWrap(True)
-                content.addWidget(location)
-                content.addWidget(label(resident(bed), 'muted'))
-                view = QPushButton('查看画面')
-                view.setIcon(icon('eye', c['ink']))
-                view.clicked.connect(lambda _checked=False, bid=bed_id: self.open_alarm_bed(bid))
-                content.addWidget(view)
-                item.setSizeHint(QSize(260, frame.sizeHint().height() + 8))
-                self.alarm_list.addItem(item)
-                self.alarm_list.setItemWidget(item, frame)
+                frame = AlarmCard(alert['label'], title(bed), resident(bed),
+                    lambda _checked=False, bid=bed_id: self.open_alarm_bed(bid), self.theme)
+                self.alarm_list.add_card(bed_id, frame)
         self.alarm_count.setText(str(len(keys)))
         self.alarm_count.setObjectName('alarmBadge' if keys else 'badge')
         self.alarm_count.style().unpolish(self.alarm_count)
@@ -1120,6 +1112,7 @@ class BedsideWindow(QMainWindow):
         if self.quitting:
             return
         self.quitting = True
+        self.avatar_cache.clear()
         self.show_notice('正在释放床位并关闭画面，请稍候…')
         self.setEnabled(False)
         for tile in self.tiles.values():
