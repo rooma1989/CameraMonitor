@@ -7,7 +7,8 @@ from fractions import Fraction
 import av
 from PySide6.QtCore import QObject,Signal,QBuffer,QIODevice
 from PySide6.QtWidgets import QMessageBox
-from PySide6.QtMultimedia import QAudioFormat,QtAudio
+from PySide6.QtMultimedia import QAudioFormat
+from bedside_monitor.audio import QtAudio
 from test_bedside_audit_fixes import ControllerFixture,UiFixture,APP
 from test_bedside_ui import PreviewDecoder
 from test_bedside_monitor import claim

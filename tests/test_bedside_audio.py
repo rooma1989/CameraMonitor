@@ -72,7 +72,8 @@ class SingleListenerTests(UiFixture):
 class AudioOutputFormatTests(unittest.TestCase):
     def test_real_resampling_supports_default_stereo_float_speaker(self):
         from PySide6.QtCore import QBuffer,QIODevice
-        from PySide6.QtMultimedia import QAudioFormat,QtAudio
+        from PySide6.QtMultimedia import QAudioFormat
+        from bedside_monitor.audio import QtAudio
         from bedside_monitor.audio import AudioOutput
         import array
         fmt=QAudioFormat();fmt.setSampleRate(48000);fmt.setChannelCount(2);fmt.setSampleFormat(QAudioFormat.SampleFormat.Float)

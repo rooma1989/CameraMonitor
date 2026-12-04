@@ -4,7 +4,11 @@ import threading
 from fractions import Fraction
 import av
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices, QtAudio
+from PySide6.QtMultimedia import QAudioFormat, QAudioSink, QMediaDevices
+try:
+    from PySide6.QtMultimedia import QtAudio
+except ImportError:  # The shipped Windows runtime is Qt 6.8.
+    from PySide6.QtMultimedia import QAudio as QtAudio
 
 
 class PcmBuffer:
