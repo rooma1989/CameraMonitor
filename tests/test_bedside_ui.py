@@ -55,7 +55,7 @@ def build_preview(folder):
     controller.beds_changed.emit(controller.beds)
     controller._claims([claim(), claim(id=8, claim_id=8, bed_id=11, grant_state='unsupported', password=None)])
     controller._alerts([{'bed_id': 10, 'bed_band': {'show': True, 'alarm_id': 1, 'alarm_short_name': '离床报警'}}])
-    if window.alarm_popup: window.alarm_popup.close()
+    if getattr(window, 'alarm_popup', None): window.alarm_popup.close()
     window.connection_changed(True)
     return window, controller
 

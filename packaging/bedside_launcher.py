@@ -29,7 +29,7 @@ def smoke_window(folder):
     # Never restore a session or contact an institution during the build check.
     controller = Controller(BedsideClient('http://127.0.0.1:1'), settings)
     window = client_app.BedsideWindow(controller, settings, autostart=NoStartup())
-    icon = Path(client_app.__file__).resolve().parents[1] / 'camera_monitor/assets/app-icon.png'
+    icon = Path(client_app.__file__).resolve().parent / 'assets/bedside-icon-v2.png'
     window.setWindowIcon(QIcon(str(icon)))
     return window
 
@@ -47,6 +47,7 @@ def smoke_test(result_path):
     from bedside_monitor.state import SessionStore
 
     assert av.Codec('h264', 'r').is_decoder
+    assert av.Codec('pcm_s16be', 'r').is_decoder
     app = QApplication.instance() or QApplication([])
     assert QSslSocket.supportsSsl(), 'TLS backend missing from the bundle'
     assert QWebSocket() is not None

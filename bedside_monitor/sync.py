@@ -122,7 +122,7 @@ class Controller(QObject):
         self.channel = None
         self.pending = {}
         self.epoch = 0
-        self.logged_in = self.closing = False
+        self.logged_in = self.closing = self.logging_out = False
         self.last_beat = self.last_alerts = self.last_beds = -1000.0
         self.local_ip = ''
         self.uid = str(settings.value('client_uid', '') or uuid.uuid4().hex)
@@ -133,6 +133,8 @@ class Controller(QObject):
         self.timer.timeout.connect(self.tick)
 
     def restore(self):
+        if str(self.settings.value('session_restore_disabled', False)).lower() in ('true', '1'):
+            return
         try:
             session = self.store.load_session()
         except CredentialError as exc:
@@ -143,7 +145,7 @@ class Controller(QObject):
             self.login(session['auth_code'])
 
     def _request(self, kind, fn, args=(), priority=10):
-        if self.closing and kind != 'quit':
+        if (self.closing and kind != 'quit') or (self.logging_out and kind not in ('logout', 'quit')):
             return
         if any(v['kind'] == kind for v in self.pending.values()):
             return
@@ -161,6 +163,9 @@ class Controller(QObject):
         worker.submit(tag, fn, args, priority)
 
     def login(self, auth_code):
+        if self.logging_out or self.closing:
+            self.notice.emit('正在结束原工作站登录，请稍候。')
+            return
         if not auth_code.strip():
             self.notice.emit('请输入管理员提供的床位监护授权码。')
             return
@@ -206,6 +211,8 @@ class Controller(QObject):
         return dict(pc_lan_ip=self.local_ip, claim_ids=list(self.claims))
 
     def claim(self, bed):
+        if not self.logged_in or self.logging_out or self.closing:
+            return
         ip = self._ip(device_ip(bed))
         if not ip:
             self.notice.emit('未找到通往床旁屏的网络，请先连接机构局域网。')
@@ -230,6 +237,17 @@ class Controller(QObject):
         self._request('release-all', self.client.release_all, (self.token,), 1)
 
     def logout(self):
+        if self.logging_out or self.closing:
+            return
+        self.logging_out = True
+        self.settings.setValue('session_restore_disabled', True)
+        self.settings.sync()
+        try:
+            if self.persisted_token:
+                self.store.clear_session(expected_token=self.persisted_token)
+        except CredentialError as exc:
+            self.notice.emit(str(exc))
+        self.auth_code = ''
         self.epoch += 1
         self.pending.clear()
         self.worker.discard_pending()
@@ -290,6 +308,8 @@ class Controller(QObject):
             self.token, self.profile, self.logged_in = token, data.get('profile') or {}, True
             try:
                 self.store.save_session(self.auth_code, self.token)
+                self.settings.setValue('session_restore_disabled', False)
+                self.settings.sync()
                 self.persisted_token = self.token
             except CredentialError as exc:
                 self.notice.emit(str(exc))
@@ -330,6 +350,8 @@ class Controller(QObject):
             self.refresh()
         elif kind == 'logout':
             self._revoke('已退出登录。')
+            if self.closing:
+                self._finish_quit()
         elif kind == 'heartbeat':
             revisions = context.get('revisions', {})
             rows = [row for row in self._valid_claim_rows(data.get('claims', []))
@@ -363,6 +385,8 @@ class Controller(QObject):
             self._retry_login(str(error))
         elif kind == 'logout':
             self._revoke('已退出登录；暂未收到释放确认，认领将在心跳超时后自动释放。')
+            if self.closing:
+                self._finish_quit()
         else:
             if kind.startswith('release:'):
                 self.intentional_releases.discard(int(kind.split(':')[1]))
@@ -509,6 +533,7 @@ class Controller(QObject):
         self.alerts_changed.emit(dict(current))
 
     def _revoke(self, message, clear_session=True):
+        self.logging_out = False
         self.timer.stop()
         self.login_retry_at = None
         self.logged_in = False
@@ -523,6 +548,10 @@ class Controller(QObject):
         self.alerts.clear()
         self.token = ''
         self.auth_code = ''
+        self.beds = []
+        self.profile = {}
+        self.local_ip = ''
+        self.beds_changed.emit([])
         self.lost_claims.clear()
         self.lost_claims_changed.emit({})
         self._emit_claims()
@@ -538,6 +567,9 @@ class Controller(QObject):
         if self.closing:
             return
         self.closing = True
+        if self.logging_out:
+            # Preserve the queued release, fenced behind any in-flight claim.
+            return
         self.finish_release_after_mutations = any(v['kind'].startswith('claim:') for v in self.pending.values())
         self.epoch += 1
         self.login_retry_at = None

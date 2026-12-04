@@ -47,3 +47,19 @@ class BedsideLauncherTests(unittest.TestCase):
                 window.deleteLater()
                 self.app.processEvents()
 
+    def test_packaged_icon_works_without_old_camera_monitor_assets(self):
+        import shutil
+        import bedside_monitor.app as client_app
+        root=Path(__file__).resolve().parents[1]
+        spec=importlib.util.spec_from_file_location('bedside_icon_check',root/'packaging/bedside_launcher.py')
+        launcher=importlib.util.module_from_spec(spec);spec.loader.exec_module(launcher)
+        with tempfile.TemporaryDirectory() as folder:
+            assets=Path(folder)/'bedside_monitor/assets';assets.mkdir(parents=True)
+            shutil.copy(root/'bedside_monitor/assets/bedside-icon-v2.png',assets/'bedside-icon-v2.png')
+            with patch.object(client_app,'__file__',str(assets.parent/'app.py')):
+                window=launcher.smoke_window(folder)
+            try:self.assertFalse(window.windowIcon().isNull(),'Bedside bundle must carry its own icon')
+            finally:
+                window.begin_quit();until=time.monotonic()+5
+                while not window.close_allowed and time.monotonic()<until:self.app.processEvents();time.sleep(.01)
+                self.assertTrue(window.close_allowed);window.deleteLater();self.app.processEvents()

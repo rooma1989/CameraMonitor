@@ -3,40 +3,26 @@ from __future__ import annotations
 
 import argparse
 import sys
+import re
 from pathlib import Path
-from PySide6.QtCore import QCoreApplication, QSettings, Qt, QTimer, QEvent, QObject, Signal, QLockFile, QStandardPaths
-from PySide6.QtGui import QIcon, QKeySequence, QShortcut
+from PySide6.QtCore import QCoreApplication, QSettings, Qt, QTimer, QEvent, QObject, Signal, QLockFile, QStandardPaths, QSize, QTime
+from PySide6.QtGui import QIcon, QKeySequence, QShortcut, QPalette, QColor, QActionGroup
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QLineEdit, QListWidget, QListWidgetItem, QSplitter, QScrollArea,
-    QGridLayout, QComboBox, QCheckBox, QFrame, QStackedWidget, QMessageBox, QDialog)
+    QGridLayout, QCheckBox, QFrame, QStackedWidget, QMessageBox, QDialog, QMenu, QToolButton, QWidgetAction)
 from camera_monitor.playback import VideoSurface
 from camera_monitor.screen_lock import ScreenLock, request_unlock, PasswordSettingsDialog
 from camera_monitor.autostart import failure_message
+from camera_monitor.choices import ChoiceButton
 from .api import BedsideClient, DEFAULT_BASE_URL
 from .autostart import BedsideAutoStart
-from .state import title, resident, alert_entries, claim_id, playback_url, unavailable
+from .state import title as original_title, resident, alert_entries, claim_id, playback_url, unavailable
 from .sync import Controller
 from .video import BedsideDecoder
+from .audio import AudioOutput
+from .design import colors, stylesheet, icon
 
-STYLE = '''
-QMainWindow, QWidget#workspace { background: #f1f5f9; color: #172b45; }
-QWidget { font-family: "PingFang SC", "Microsoft YaHei", sans-serif; font-size: 13px; color: #172b45; }
-QFrame#top { background: white; border-bottom: 1px solid #e2e8f0; }
-QFrame#card { background: white; border: 1px solid #dce5ef; border-radius: 12px; }
-QLabel#brand { font-size: 21px; font-weight: 650; color: #15375e; }
-QLabel#muted { color: #64748b; }
-QLabel#notice { background: #fffbeb; color: #92400e; padding: 10px; border-radius: 6px; }
-QPushButton { background: white; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 13px; color: #334155; }
-QPushButton:hover { background: #eff6ff; border-color: #60a5fa; }
-QPushButton:disabled { color: #94a3b8; background: #f8fafc; }
-QPushButton#primary { background: #2563eb; border-color: #2563eb; color: white; }
-QPushButton#danger { color: #b91c1c; }
-QLineEdit, QComboBox { background: white; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px; }
-QListWidget { background: white; border: 1px solid #dce5ef; border-radius: 8px; padding: 4px; }
-QListWidget::item { padding: 10px 7px; border-bottom: 1px solid #f1f5f9; }
-QListWidget::item:selected { background: #eff6ff; color: #1d4ed8; border-radius: 6px; }
-QScrollArea { border: none; }
-'''
+
 
 
 def label(text='', name=''):
@@ -47,7 +33,38 @@ def label(text='', name=''):
     return widget
 
 
+def title(bed):
+    building = str(bed.get('build_name') or bed.get('building_name') or '')
+    floor = str(bed.get('floor_name') or '')
+    match = re.fullmatch(r'(\d+)\s*(?:层|楼|[Ff])?', floor)
+    if match:
+        floor = match.group(1) + 'F'
+    number = short_title(bed)
+    if bed.get('room_name') or bed.get('bed_name'):
+        return ' · '.join(v for v in (building, floor, number) if v)
+    return original_title(bed)
+
+
+def short_title(bed):
+    room = str(bed.get('room_name') or '').removesuffix('室')
+    number = str(bed.get('bed_name') or '').removesuffix('床')
+    return '-'.join(v for v in (room, number) if v) or original_title(bed)
+
+
+class BedsideSurface(VideoSurface):
+    """Scope the shared video palette so it cannot recolor overlay controls."""
+    def __init__(self):
+        super().__init__()
+        self.setObjectName('bedsideVideo')
+
+    def setStyleSheet(self, _style):
+        c = colors('dark')
+        super().setStyleSheet('QLabel#bedsideVideo { background: ' + c['video-black']
+                             + '; color: ' + c['on-video-muted'] + '; border-radius: 10px; }')
+
+
 class Tile(QFrame):
+    listen_requested = Signal(int)
     def __init__(self, controller, cid, parent=None, decoder_factory=BedsideDecoder):
         super().__init__(parent)
         self.setObjectName('card')
@@ -57,34 +74,64 @@ class Tile(QFrame):
         self.active_url = ''
         self.restart_pending = False
         self.want_video = True
+        self.want_audio = False
+        self.audio_live = False
+        self.audio_notice = ''
+        self.alarm_label = ''
+        self.audio_output = None
         self.retiring = False
         self.decoder_live = False
         self.decoder_status = '正在连接床旁屏…'
+        self.setProperty('alarm', False)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-        header = QHBoxLayout()
-        self.heading = label('床位')
-        self.heading.setStyleSheet('font-weight: 650; font-size: 15px;')
-        self.person = label('', 'muted')
-        header.addWidget(self.heading, 1)
-        header.addWidget(self.person)
-        layout.addLayout(header)
-        self.surface = VideoSurface()
-        self.surface.setMinimumSize(220, 125)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        self.surface = BedsideSurface()
+        self.surface.setMinimumSize(0, 0)
         self.surface.reset('正在准备视频…')
         layout.addWidget(self.surface, 1)
+        overlay = QVBoxLayout(self.surface)
+        overlay.setContentsMargins(0, 0, 0, 0)
+        overlay.setSpacing(0)
+        self.header_strip = QFrame()
+        self.header_strip.setObjectName('videoStrip')
+        header = QHBoxLayout(self.header_strip)
+        header.setContentsMargins(12, 8, 12, 8)
+        self.heading = label('床位')
+        self.heading.setStyleSheet('font-weight: 600; font-size: 14px;')
+        self.person = label('', 'muted')
+        self.live = label('连接中…', 'live')
+        header.addWidget(self.heading)
+        header.addWidget(self.person, 1)
+        header.addWidget(self.live)
+        overlay.addWidget(self.header_strip)
+        overlay.addStretch(1)
+        footer = QFrame()
+        footer.setObjectName('videoStrip')
+        foot = QVBoxLayout(footer)
+        foot.setContentsMargins(12, 6, 12, 8)
+        foot.setSpacing(4)
         self.status = label('等待授权', 'muted')
         self.status.setWordWrap(True)
-        layout.addWidget(self.status)
+        self.status.setStyleSheet('font-size: 12px;')
+        foot.addWidget(self.status)
         controls = QHBoxLayout()
-        self.toggle = QPushButton('停止画面')
+        controls.setSpacing(8)
+        self.toggle = QPushButton('停止')
+        self.toggle.setToolTip('停止画面，继续接收报警')
         self.toggle.clicked.connect(self.toggle_video)
-        self.release_button = QPushButton('释放床位')
-        self.release_button.clicked.connect(self.release)
-        controls.addWidget(self.toggle)
+        self.release_button = QPushButton('释放')
+        self.release_button.setToolTip('释放床位')
+        self.release_button.clicked.connect(self.confirm_release)
+        self.listen_button = QPushButton('收听')
+        self.listen_button.setToolTip('收听这张床的实时声音；一次只收听一张床')
+        self.listen_button.clicked.connect(lambda: self.listen_requested.emit(self.cid))
+        controls.addWidget(self.listen_button)
         controls.addStretch()
+        controls.addWidget(self.toggle)
         controls.addWidget(self.release_button)
-        layout.addLayout(controls)
+        foot.addLayout(controls)
+        overlay.addWidget(footer)
         self.render_timer = QTimer(self)
         self.render_timer.setInterval(33)
         self.render_timer.timeout.connect(self.render)
@@ -100,7 +147,8 @@ class Tile(QFrame):
 
     def set_claim(self, claim, bed):
         self.claim = dict(claim)
-        self.heading.setText(title(bed or claim))
+        self.heading.setText(short_title(bed or claim))
+        self.heading.setToolTip(title(bed or claim))
         self.person.setText(resident(bed or claim))
         message = unavailable(claim)
         url = playback_url(claim) if self.want_video else ''
@@ -120,8 +168,12 @@ class Tile(QFrame):
             self.status.setText(message or '视频暂不可用，报警仍会显示')
             self.surface.reset(message or '视频暂不可用，报警仍会显示')
         else:
-            self.status.setText(self.decoder_status)
-        self.toggle.setText('停止画面' if self.want_video else '打开画面')
+            self.update_status()
+        if not url:
+            self.live.setText('已停止' if not self.want_video else '离线')
+        self.update_badge()
+        self.listen_button.setEnabled(bool(url) and self.want_video)
+        self.toggle.setText('停止' if self.want_video else '播放')
 
     def start_decoder(self):
         if not self.active_url or self.retiring or self.decoder is not None:
@@ -131,21 +183,33 @@ class Tile(QFrame):
         self.status.setText(self.decoder_status)
         self.surface.reset(self.decoder_status)
         self.restart_pending = False
-        self.decoder = self.decoder_factory(self.active_url, self, max_width=1280, transport='tcp')
+        self.audio_live = False
+        if self.want_audio and not self.start_audio_output():
+            self.want_audio = False
+        self.listen_button.setText('静音' if self.want_audio else '收听')
+        self.decoder = self.decoder_factory(self.active_url, self, max_width=1280, transport='tcp', listen=self.want_audio)
         decoder, url = self.decoder, self.active_url
         def current(callback, text):
-            if self.decoder is decoder and self.active_url == url and not self.retiring:
+            if self.decoder is decoder and self.active_url == url and not self.retiring and not self.restart_pending:
                 callback(text)
         decoder.ready.connect(lambda text: current(self.ready, text))
         decoder.recovering.connect(lambda text: current(self.recovering, text))
         decoder.error.connect(lambda text: current(self.failed, text))
+        if hasattr(decoder, 'audio_state'):
+            decoder.audio_state.connect(lambda state: current(self.audio_state, state))
         self.decoder.finished.connect(self.decoder_finished)
         self.decoder.start()
 
     def stop_decoder(self):
         self.retry_timer.stop()
+        self.audio_live = False
+        if self.audio_output is not None:
+            self.audio_output.stop()
         if self.decoder:
             self.decoder.cancel.set()
+            pcm = getattr(self.decoder, 'pcm', None)
+            if pcm is not None:
+                pcm.close()
 
     def decoder_finished(self):
         finished = self.decoder
@@ -164,24 +228,33 @@ class Tile(QFrame):
         if not self.active_url or self.retiring:
             return
         self.decoder_live = True
+        self.update_badge()
         self.decoder_status = text
-        self.status.setText(text)
+        self.update_status()
 
     def recovering(self, text):
         if not self.active_url or self.retiring:
             return
         self.decoder_live = False
+        self.update_badge()
         self.decoder_status = text
         self.status.setText(text)
+        self.audio_live = False
+        if self.audio_output is not None:
+            self.audio_output.stop()
         self.surface.reset(text)
 
     def failed(self, text):
         if not self.active_url or self.retiring:
             return
         self.decoder_live = False
+        self.update_badge()
         self.decoder_status = text
         self.status.setText(text)
         self.surface.reset(text)
+        self.audio_live = False
+        if self.audio_output is not None:
+            self.audio_output.stop()
         self.controller.refresh_claim(self.cid)
 
     def retry(self):
@@ -194,16 +267,109 @@ class Tile(QFrame):
             image = self.decoder.take_frame()
             if image is not None:
                 self.surface.show_frame(image)
+            if self.want_audio and self.audio_output is not None and hasattr(self.decoder, 'pcm'):
+                self.audio_output.write_from(self.decoder.pcm)
+
+    def update_status(self):
+        sound = '收听中' if self.audio_live else '声音连接中' if self.want_audio else '静音'
+        self.status.setText(self.decoder_status + ' · ' + (self.audio_notice or sound))
+
+    def start_audio_output(self):
+        if self.audio_output is None:
+            self.audio_output = AudioOutput(self)
+            self.audio_output.error.connect(self.audio_failed)
+        if not self.audio_output.start():
+            self.audio_notice = self.audio_output.last_error
+            return False
+        return True
+
+    def audio_failed(self, message):
+        self.audio_notice = message
+        self.set_listening(False)
+
+    def audio_state(self, state):
+        if not self.want_audio:
+            return
+        if state == 'playing':
+            if not self.start_audio_output():
+                self.set_listening(False)
+                return
+            self.audio_live = True
+        elif state == 'unavailable':
+            self.audio_notice = '此床声音暂不可用，画面继续显示'
+            self.set_listening(False)
+            return
+        else:
+            self.audio_live = False
+            if self.audio_output is not None:
+                self.audio_output.stop()
+        self.update_status()
+
+    def set_listening(self, enabled):
+        enabled = bool(enabled and self.want_video and self.active_url and not self.retiring)
+        if enabled == self.want_audio:
+            return
+        self.want_audio = enabled
+        self.audio_live = False
+        if enabled:
+            self.audio_notice = ''
+        self.listen_button.setText('静音' if enabled else '收听')
+        self.restart_pending = bool(self.active_url)
+        self.stop_decoder()
+        if self.decoder is None:
+            self.start_decoder()
+        self.update_status()
 
     def toggle_video(self):
+        if self.want_video:
+            self.want_audio = False
+            self.listen_button.setText('收听')
         self.want_video = not self.want_video
         self.set_claim(self.claim, next((b for b in self.controller.beds if int(b['bed_id']) == int(self.claim['bed_id'])), {}))
 
+    def stop_video(self):
+        if self.want_video:
+            self.toggle_video()
+        else:
+            self.stop_decoder()
+
+    def update_badge(self):
+        self.live.setProperty('offline', not self.decoder_live)
+        self.live.setProperty('alarm', bool(self.property('alarm')))
+        if self.property('alarm'):
+            text = self.alarm_label or '报警中'
+        elif self.decoder_live:
+            text = '● LIVE'
+        else:
+            text = '已停止' if not self.want_video else '连接中…' if self.active_url else '离线'
+        self.live.setText(text)
+        self.live.style().unpolish(self.live)
+        self.live.style().polish(self.live)
+
+    def set_alarm(self, enabled, text=None):
+        if text is not None:
+            self.alarm_label = text
+        self.setProperty('alarm', bool(enabled))
+        self.header_strip.setProperty('alarm', bool(enabled))
+        for widget in (self, self.header_strip):
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+            widget.update()
+        self.update_badge()
+
+    def confirm_release(self):
+        if QMessageBox.question(self, '释放床位', '确定释放这张床位？释放后本站将停止接收该床位的画面和报警。',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.release()
+
     def release(self):
+        self.stop_video()
         self.controller.release(self.cid)
 
     def retire(self):
         self.retiring = True
+        self.want_audio = False
         self.active_url = ''
         self.render_timer.stop()
         self.stop_decoder()
@@ -228,43 +394,113 @@ class BedsideWindow(QMainWindow):
         self.setWindowTitle('床位监护 · 护理工作站')
         self.resize(1440, 900)
         self.setMinimumSize(950, 650)
-        self.setStyleSheet(STYLE)
+        self.theme = str(settings.value('theme', 'dark'))
+        if self.theme not in ('dark', 'light'):
+            self.theme = 'dark'
+        self.checked_beds = set()
+        self.bed_filter = 'all'
+        self.drawer_open = False
+        self.setStyleSheet(stylesheet(self.theme))
         root = QWidget()
         root.setObjectName('workspace')
         outer = QVBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
-        top = QFrame()
-        top.setObjectName('top')
-        bar = QHBoxLayout(top)
-        bar.setContentsMargins(22, 16, 22, 16)
+        self.top = QFrame()
+        self.top.setObjectName('top')
+        self.top.setFixedHeight(56)
+        bar = QHBoxLayout(self.top)
+        bar.setContentsMargins(16, 0, 16, 0)
+        bar.setSpacing(12)
+        self.brand_mark = label('', 'brandMark')
+        self.brand_mark.setFixedSize(28, 28)
+        bar.addWidget(self.brand_mark)
         bar.addWidget(label('床位监护', 'brand'))
         self.institution = label('护理工作站', 'muted')
+        self.institution.setMinimumWidth(0)
         bar.addWidget(self.institution, 1)
-        self.connection = label('请登录', 'muted')
+        self.clock_label = label('', 'clock')
+        bar.addWidget(self.clock_label)
+        bar.addStretch()
+        self.connection = label('请登录', 'connection')
+        self.connection.setFixedHeight(24)
+        self.connection.setToolTip('实时通道断开时使用网络轮询继续接收报警及续租')
         bar.addWidget(self.connection)
-        self.auto = QCheckBox('开机启动')
-        self.auto.setChecked(str(settings.value('autostart', False)).lower() in ('1', 'true'))
-        self.auto.toggled.connect(self.set_autostart)
-        bar.addWidget(self.auto)
-        self.auto_fullscreen = QCheckBox('启动全屏')
-        self.auto_fullscreen.setChecked(str(settings.value('start_fullscreen', False)).lower() in ('1', 'true'))
-        self.auto_fullscreen.toggled.connect(self.save_start_fullscreen)
-        bar.addWidget(self.auto_fullscreen)
         self.fullscreen = QPushButton('全屏')
+        self.fullscreen.setObjectName('ghost')
         self.fullscreen.clicked.connect(self.toggle_fullscreen)
         bar.addWidget(self.fullscreen)
-        password = QPushButton('全屏密码')
-        password.clicked.connect(self.password_settings)
-        bar.addWidget(password)
-        outer.addWidget(top)
+        self.settings_button = QToolButton()
+        self.settings_button.setObjectName('ghost')
+        self.settings_button.setFixedSize(36, 36)
+        self.settings_button.setToolTip('设置')
+        self.settings_button.setAccessibleName('设置')
+        self.settings_menu = QMenu(self)
+        self.settings_button.setMenu(self.settings_menu)
+        self.settings_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        bar.addWidget(self.settings_button)
+        # Retain the established checkbox methods as the settings model, with menu actions as UI.
+        self.auto = QCheckBox('开机启动', self)
+        self.auto.hide()
+        self.auto.setChecked(str(settings.value('autostart', False)).lower() in ('1', 'true'))
+        self.auto.toggled.connect(self.set_autostart)
+        self.auto_action = self.settings_menu.addAction('开机启动')
+        self.auto_action.setCheckable(True)
+        self.auto_action.setChecked(self.auto.isChecked())
+        self.auto_action.triggered.connect(self.auto.setChecked)
+        self.auto.toggled.connect(self.auto_action.setChecked)
+        self.auto_fullscreen = QCheckBox('启动全屏', self)
+        self.auto_fullscreen.hide()
+        self.auto_fullscreen.setChecked(str(settings.value('start_fullscreen', False)).lower() in ('1', 'true'))
+        self.auto_fullscreen.toggled.connect(self.save_start_fullscreen)
+        action = self.settings_menu.addAction('启动时全屏')
+        action.setCheckable(True)
+        action.setChecked(self.auto_fullscreen.isChecked())
+        action.triggered.connect(self.auto_fullscreen.setChecked)
+        self.settings_menu.addAction('全屏密码…', self.password_settings)
+        self.settings_menu.addSeparator()
+        theme_menu = self.settings_menu.addMenu('主题')
+        self.theme_group = QActionGroup(self)
+        self.theme_actions = {}
+        for value, name in (('dark', '深色'), ('light', '浅色')):
+            action = theme_menu.addAction(name)
+            action.setCheckable(True)
+            action.setChecked(value == self.theme)
+            action.triggered.connect(lambda _checked=False, v=value: self.apply_theme(v))
+            self.theme_group.addAction(action)
+            self.theme_actions[value] = action
+        self.account_button = QToolButton()
+        self.account_button.setText('工作站')
+        self.account_button.setObjectName('ghost')
+        self.account_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.account_button.setToolTip('工作站与授权码')
+        self.account_menu = QMenu(self)
+        self.account_info = self.account_menu.addAction('护理工作站')
+        self.account_info.setEnabled(False)
+        self.account_menu.addSeparator()
+        self.change_code = QPushButton('更换授权码')
+        self.change_code.setObjectName('danger')
+        self.change_code.setToolTip('释放当前床位、清除本机登录，再输入新的授权码')
+        self.change_code.clicked.connect(self.logout)
+        change_action = QWidgetAction(self.account_menu)
+        change_action.setDefaultWidget(self.change_code)
+        self.account_menu.addAction(change_action)
+        self.account_menu.addAction('退出登录', self.logout)
+        self.account_button.setMenu(self.account_menu)
+        self.account_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        bar.addWidget(self.account_button)
+        self.clock_timer = QTimer(self)
+        self.clock_timer.setInterval(1000)
+        self.clock_timer.timeout.connect(lambda: self.clock_label.setText(QTime.currentTime().toString('HH:mm:ss')))
+        self.clock_timer.start()
+        self.clock_timer.timeout.emit()
+        outer.addWidget(self.top)
         self.notice = label('', 'notice')
         self.notice.setWordWrap(True)
         self.notice.hide()
         outer.addWidget(self.notice)
-        self.claim_notice = label('', 'notice')
+        self.claim_notice = label('', 'claimNotice')
         self.claim_notice.setWordWrap(True)
-        self.claim_notice.setStyleSheet('background: #fee2e2; color: #991b1b; padding: 14px; font-weight: 650;')
         self.claim_notice.hide()
         outer.addWidget(self.claim_notice)
         self.pages = QStackedWidget()
@@ -272,6 +508,7 @@ class BedsideWindow(QMainWindow):
         self.build_login()
         self.build_workspace()
         self.setCentralWidget(root)
+        self.apply_theme(self.theme)
         controller.beds_changed.connect(self.beds_changed)
         controller.claims_changed.connect(self.claims_changed)
         controller.alerts_changed.connect(self.alerts_changed)
@@ -321,83 +558,241 @@ class BedsideWindow(QMainWindow):
         self.pages.addWidget(page)
 
     def build_workspace(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(20, 18, 20, 18)
-        controls = QHBoxLayout()
-        self.summary = label('我的监护床位 · 0 张')
-        self.summary.setStyleSheet('font-size: 17px; font-weight: 650;')
+        self.workspace_page = page = QWidget()
+        self.body = layout = QHBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self.bed_panel = sidebar = QFrame()
+        sidebar.setObjectName('rail')
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(12, 16, 12, 12)
+        side.setSpacing(12)
+        header = QHBoxLayout()
+        header.addWidget(label('机构床位', 'section'), 1)
+        self.bed_count = label('0', 'badge')
+        header.addWidget(self.bed_count)
+        side.addLayout(header)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText('搜索房间、床号或姓名')
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(self.render_beds)
+        side.addWidget(self.search)
+        chips = QHBoxLayout()
+        chips.setSpacing(6)
+        self.filter_buttons = {}
+        for key, text in (('all', '全部'), ('mine', '本站 0'), ('free', '未认领 0')):
+            button = QPushButton(text)
+            button.setObjectName('chip')
+            button.setCheckable(True)
+            button.setChecked(key == 'all')
+            button.clicked.connect(lambda _checked=False, k=key: self.set_bed_filter(k))
+            chips.addWidget(button)
+            self.filter_buttons[key] = button
+        side.addLayout(chips)
+        self.bed_list = QListWidget()
+        self.bed_list.itemDoubleClicked.connect(self.claim_selected)
+        self.bed_list.currentItemChanged.connect(self.selection_changed)
+        self.bed_list.itemChanged.connect(self.bed_checked)
+        side.addWidget(self.bed_list, 1)
+        self.claim_button = QPushButton('认领选中床位 (0)')
+        self.claim_button.setObjectName('primary')
+        self.claim_button.setMinimumHeight(40)
+        self.claim_button.clicked.connect(self.claim_selected)
+        self.claim_button.setEnabled(False)
+        side.addWidget(self.claim_button)
+        layout.addWidget(sidebar)
+        self.center = center = QWidget()
+        center.setMinimumWidth(0)
+        middle = QVBoxLayout(center)
+        middle.setContentsMargins(0, 0, 0, 0)
+        middle.setSpacing(0)
+        toolbar = QFrame()
+        toolbar.setObjectName('toolbar')
+        controls = QHBoxLayout(toolbar)
+        controls.setContentsMargins(16, 12, 16, 12)
+        controls.setSpacing(8)
+        self.summary = label('我的监护 · 0', 'section')
         controls.addWidget(self.summary, 1)
-        controls.addWidget(label('每行画面', 'muted'))
-        self.columns = QComboBox()
-        self.columns.addItems(['1', '2', '3', '4'])
-        self.columns.setCurrentText(str(self.settings.value('columns', '2')))
-        self.columns.currentTextChanged.connect(self.relayout)
-        controls.addWidget(self.columns)
-        refresh = QPushButton('刷新床位')
-        refresh.clicked.connect(self.controller.refresh)
-        controls.addWidget(refresh)
+        controls.addWidget(label('每行', 'subtle'))
+        # The shared choice model also exposes automatic layout in Settings.
+        self.columns = ChoiceButton()
+        self.columns.setParent(self)
+        choices = ['自动', '1', '2', '3', '4']
+        self.columns.addItems(choices)
+        saved = str(self.settings.value('columns', '自动'))
+        self.columns.setCurrentIndex(choices.index(saved) if saved in choices else 0)
+        self.columns.hide()
+        self.columns.menu().setStyleSheet('QMenu { background: white; color: #172b45; border: 1px solid #cbd5e1; } QMenu::item { padding: 7px 24px; } QMenu::item:selected { background: #2563eb; color: white; }')
+        palette = QPalette(self.columns.menu().palette())
+        for role, value in ((QPalette.ColorRole.Window, '#ffffff'), (QPalette.ColorRole.Base, '#ffffff'),
+                            (QPalette.ColorRole.Text, '#172b45'), (QPalette.ColorRole.WindowText, '#172b45')):
+            palette.setColor(role, QColor(value))
+        self.columns.menu().aboutToShow.connect(lambda: self.columns.menu().setPalette(palette))
+        self.columns.currentIndexChanged.connect(self.relayout)
+        self.settings_menu.addSeparator()
+        self.auto_layout_action = self.settings_menu.addAction('自动布局')
+        self.auto_layout_action.setCheckable(True)
+        self.auto_layout_action.setChecked(saved == '自动')
+        self.auto_layout_action.triggered.connect(lambda: self.columns.setCurrentIndex(0))
+        segment = QFrame()
+        segment.setObjectName('segment')
+        segments = QHBoxLayout(segment)
+        segments.setContentsMargins(2, 2, 2, 2)
+        segments.setSpacing(0)
+        self.column_buttons = {}
+        for n in range(1, 5):
+            button = QPushButton(str(n))
+            button.setObjectName('segmentButton')
+            button.setCheckable(True)
+            button.setAccessibleName(f'每行 {n} 个画面')
+            button.clicked.connect(lambda _checked=False, count=n: self.columns.setCurrentIndex(count))
+            segments.addWidget(button)
+            self.column_buttons[n] = button
+        controls.addWidget(segment)
+        self.refresh_button = QPushButton('刷新')
+        self.refresh_button.clicked.connect(self.refresh_beds)
+        controls.addWidget(self.refresh_button)
         release_all = QPushButton('释放全部')
         release_all.setObjectName('danger')
         release_all.clicked.connect(self.release_all)
         controls.addWidget(release_all)
-        logout = QPushButton('退出登录')
-        logout.clicked.connect(self.logout)
-        controls.addWidget(logout)
-        layout.addLayout(controls)
-        splitter = QSplitter()
-        sidebar = QWidget()
-        side = QVBoxLayout(sidebar)
-        side.setContentsMargins(0, 8, 8, 0)
-        side.addWidget(label('机构床位'))
-        self.search = QLineEdit()
-        self.search.setPlaceholderText('搜索房间、床号或姓名')
-        self.search.textChanged.connect(self.render_beds)
-        side.addWidget(self.search)
-        self.bed_list = QListWidget()
-        self.bed_list.itemDoubleClicked.connect(self.claim_selected)
-        self.bed_list.currentItemChanged.connect(self.selection_changed)
-        side.addWidget(self.bed_list, 1)
-        self.claim_button = QPushButton('认领选中床位')
-        self.claim_button.setObjectName('primary')
-        self.claim_button.clicked.connect(self.claim_selected)
-        self.claim_button.setEnabled(False)
-        side.addWidget(self.claim_button)
-        splitter.addWidget(sidebar)
-        center = QWidget()
-        middle = QVBoxLayout(center)
-        middle.setContentsMargins(8, 8, 8, 0)
-        self.empty = label('从左侧选择床位并认领，即可查看画面和当前报警。', 'muted')
+        middle.addWidget(toolbar)
+        self.empty = label('从左侧认领床位', 'empty')
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setWordWrap(True)
-        middle.addWidget(self.empty)
+        middle.addWidget(self.empty, 1)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.wall = QWidget()
         self.wall.setObjectName('workspace')
         self.grid = QGridLayout(self.wall)
-        self.grid.setContentsMargins(0, 0, 0, 0)
-        self.grid.setSpacing(14)
+        self.grid.setContentsMargins(12, 12, 12, 12)
+        self.grid.setSpacing(8)
         self.scroll.setWidget(self.wall)
+        self.layout_timer = QTimer(self)
+        self.layout_timer.setSingleShot(True)
+        self.layout_timer.timeout.connect(self.relayout)
+        self.scroll.viewport().installEventFilter(self)
         middle.addWidget(self.scroll, 1)
-        splitter.addWidget(center)
-        alarms = QWidget()
+        layout.addWidget(center, 1)
+        self.alarm_panel = alarms = QFrame()
+        alarms.setObjectName('rail')
         right = QVBoxLayout(alarms)
-        right.setContentsMargins(8, 8, 0, 0)
-        self.alarm_heading = label('当前报警 · 0')
-        self.alarm_heading.setStyleSheet('font-weight: 650; color: #b45309;')
-        right.addWidget(self.alarm_heading)
+        right.setContentsMargins(12, 16, 12, 12)
+        right.setSpacing(12)
+        alarm_header = QHBoxLayout()
+        self.alarm_heading = label('当前报警', 'section')
+        alarm_header.addWidget(self.alarm_heading, 1)
+        self.alarm_count = label('0', 'badge')
+        alarm_header.addWidget(self.alarm_count)
+        self.drawer_close = QPushButton('收起')
+        self.drawer_close.clicked.connect(self.toggle_alarm_drawer)
+        self.drawer_close.hide()
+        alarm_header.addWidget(self.drawer_close)
+        right.addLayout(alarm_header)
+        self.alarm_empty = label('暂无报警', 'subtle')
+        self.alarm_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        right.addWidget(self.alarm_empty)
         self.alarm_list = QListWidget()
+        self.alarm_list.setObjectName('alarmList')
         self.alarm_list.itemClicked.connect(self.open_alarm)
         right.addWidget(self.alarm_list, 1)
-        hint = label('仅显示本工作站认领床位的当前报警。点击报警可打开对应画面。', 'muted')
+        hint = label('仅显示本站认领床位的报警。点击报警可定位到对应画面。', 'subtle')
         hint.setWordWrap(True)
         right.addWidget(hint)
-        splitter.addWidget(alarms)
-        splitter.setSizes([270, 850, 270])
-        splitter.setStretchFactor(1, 1)
-        layout.addWidget(splitter, 1)
+        layout.addWidget(alarms)
+        self.alarm_drawer_button = QPushButton('报警\n0')
+        self.alarm_drawer_button.setObjectName('ghost')
+        self.alarm_drawer_button.setFixedWidth(56)
+        self.alarm_drawer_button.setAccessibleName('展开当前报警')
+        self.alarm_drawer_button.clicked.connect(self.toggle_alarm_drawer)
+        self.alarm_drawer_button.hide()
+        layout.addWidget(self.alarm_drawer_button)
         self.pages.addWidget(page)
+
+    def apply_theme(self, theme):
+        self.theme = theme if theme in ('dark', 'light') else 'dark'
+        self.settings.setValue('theme', self.theme)
+        self.setStyleSheet(stylesheet(self.theme))
+        c = colors(self.theme)
+        self.brand_mark.setPixmap(icon('brand', '#ffffff', 20).pixmap(20, 20))
+        self.fullscreen.setIcon(icon('fullscreen', c['ink-muted']))
+        self.settings_button.setIcon(icon('settings', c['ink-muted']))
+        self.account_button.setIcon(icon('logout', c['ink-muted']))
+        self.refresh_button.setIcon(icon('refresh', c['ink']))
+        self.search.addAction(icon('search', c['ink-subtle']), QLineEdit.ActionPosition.LeadingPosition) if not self.search.actions() else self.search.actions()[0].setIcon(icon('search', c['ink-subtle']))
+        for key, action in self.theme_actions.items():
+            action.setChecked(key == self.theme)
+        self.settings.sync()
+        for tile in self.tiles.values():
+            tile.setStyleSheet('')
+            tile.set_alarm(tile.property('alarm'))
+        if self.controller.alerts:
+            self.alerts_changed(self.controller.alerts)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if not hasattr(self, 'alarm_panel'):
+            return
+        wide = self.width() >= 1280
+        rail_width = 300 if self.width() >= 1680 else 280 if wide else 230
+        self.bed_panel.setFixedWidth(rail_width)
+        self.alarm_drawer_button.setVisible(not wide)
+        self.drawer_close.setVisible(not wide)
+        self.clock_label.setVisible(self.width() >= 1180)
+        if wide:
+            if self.body.indexOf(self.alarm_panel) < 0:
+                self.body.insertWidget(2, self.alarm_panel)
+            self.drawer_open = False
+            self.alarm_panel.setFixedWidth(340 if self.width() >= 1680 else 320)
+            self.alarm_panel.show()
+        else:
+            if self.body.indexOf(self.alarm_panel) >= 0:
+                self.body.removeWidget(self.alarm_panel)
+                self.alarm_panel.setParent(self.workspace_page)
+            self.alarm_panel.setVisible(self.drawer_open)
+            if self.drawer_open:
+                self.position_alarm_drawer()
+        self.layout_timer.start(0)
+
+    def position_alarm_drawer(self):
+        self.alarm_panel.setFixedWidth(320)
+        self.alarm_panel.setGeometry(max(0, self.workspace_page.width() - 376), 0, 320, self.workspace_page.height())
+        self.alarm_panel.raise_()
+
+    def toggle_alarm_drawer(self):
+        self.drawer_open = not self.drawer_open
+        self.alarm_panel.setVisible(self.drawer_open)
+        if self.drawer_open:
+            self.position_alarm_drawer()
+
+    def set_bed_filter(self, value):
+        self.bed_filter = value
+        for key, button in self.filter_buttons.items():
+            button.setChecked(key == value)
+        self.render_beds()
+
+    def bed_checked(self, item):
+        bed = item.data(Qt.ItemDataRole.UserRole)
+        if not bed:
+            return
+        bid = int(bed['bed_id'])
+        if item.checkState() == Qt.CheckState.Checked:
+            self.checked_beds.add(bid)
+        else:
+            self.checked_beds.discard(bid)
+        self.selection_changed(self.bed_list.currentItem())
+
+    def refresh_beds(self):
+        self.refresh_button.setEnabled(False)
+        self.refresh_button.setText('刷新中…')
+        self.controller.refresh()
+        QTimer.singleShot(5000, self.finish_refresh)
+
+    def finish_refresh(self):
+        self.refresh_button.setEnabled(True)
+        self.refresh_button.setText('刷新')
 
     def login(self):
         self.notice.hide()
@@ -412,7 +807,18 @@ class BedsideWindow(QMainWindow):
         if profile is not None:
             self.code.clear()
             self.institution.setText(str(profile.get('institution_name') or profile.get('name') or '护理工作站'))
+            name = str(profile.get('name') or '工作站')
+            self.account_button.setText(name[:10])
+            self.account_info.setText(name)
+            self.checked_beds.clear()
             self.notice.hide()
+        else:
+            self.institution.setText('护理工作站')
+            self.account_button.setText('工作站')
+            self.account_info.setText('护理工作站')
+            self.checked_beds.clear()
+            self.pages.setEnabled(True)
+            self.change_code.setEnabled(True)
 
     def lost_claims_changed(self, losses):
         self.claim_notice.setText('\n'.join(row['message'] for row in losses.values()))
@@ -423,59 +829,84 @@ class BedsideWindow(QMainWindow):
         self.notice.show()
 
     def connection_changed(self, online):
-        offline = '● 实时通道恢复中，已切换网络轮询' if self.controller.logged_in else '● 登录恢复中，暂无法接收新报警'
-        self.connection.setText('● 实时连接' if online else offline)
-        self.connection.setStyleSheet('color: #15803d;' if online else 'color: #b45309;')
+        self.connection.setText('● 实时连接' if online else '● 重连中…' if self.controller.logged_in else '● 请重新登录')
+        self.connection.setProperty('online', bool(online))
+        self.connection.style().unpolish(self.connection)
+        self.connection.style().polish(self.connection)
 
     def beds_changed(self, beds):
+        self.finish_refresh()
         self.render_beds()
         self.claims_changed(self.controller.claims)
 
+    def bed_state(self, bed):
+        if int(bed['bed_id']) in {int(c['bed_id']) for c in self.controller.claims.values()}:
+            return 'mine'
+        claim = bed.get('claim') or {}
+        state = claim if isinstance(claim, str) else claim.get('state') or claim.get('status')
+        return 'other' if state == 'other' else 'free'
+
     def render_beds(self):
         selected = self.bed_list.currentItem()
-        selected_id = selected.data(Qt.ItemDataRole.UserRole).get('bed_id') if selected else None
+        selected_id = (selected.data(Qt.ItemDataRole.UserRole) or {}).get('bed_id') if selected else None
+        self.bed_list.blockSignals(True)
         self.bed_list.clear()
         query = self.search.text().strip().casefold()
-        mine = {int(c['bed_id']) for c in self.controller.claims.values()}
-        for bed in self.controller.beds:
-            name = title(bed)
-            person = resident(bed)
+        available = {int(b['bed_id']) for b in self.controller.beds if self.bed_state(b) == 'free'}
+        self.checked_beds.intersection_update(available)
+        self.bed_count.setText(str(len(self.controller.beds)))
+        mine_count = sum(self.bed_state(b) == 'mine' for b in self.controller.beds)
+        self.filter_buttons['mine'].setText(f'本站 {mine_count}')
+        self.filter_buttons['free'].setText(f'未认领 {len(available)}')
+        def natural(text):
+            return tuple((0, int(v)) if v.isdigit() else (1, v.casefold()) for v in re.split(r'(\d+)', text))
+        beds = sorted(self.controller.beds, key=lambda b: ({'mine': 0, 'free': 1, 'other': 2}[self.bed_state(b)], natural(title(b))))
+        for bed in beds:
+            name, person, state = title(bed), resident(bed), self.bed_state(bed)
             if query and query not in (name + person).casefold():
                 continue
+            if self.bed_filter != 'all' and state != self.bed_filter:
+                continue
             claim = bed.get('claim') or {}
-            state = claim if isinstance(claim, str) else claim.get('state') or claim.get('status')
-            if int(bed['bed_id']) in mine:
-                status = '本工作站监护中'
-            elif state == 'other':
-                status = f"已认领 · {claim.get('profile_name') or '其他工作站'}" if isinstance(claim, dict) else '其他工作站监护中'
-                if isinstance(claim, dict) and claim.get('device_name'):
-                    status += f"\n{claim['device_name']}"
-            else:
-                status = '可以认领'
-            if not (bed.get('device') or {}).get('online'):
-                status += ' · 屏离线'
+            status = '本站' if state == 'mine' else ('已认领 · ' + str(claim.get('profile_name') or '其他工作站') if isinstance(claim, dict) else '其他工作站') if state == 'other' else '未认领'
+            if state == 'mine':
+                status += ' · 在线' if (bed.get('device') or {}).get('online') else ' · 离线'
             item = QListWidgetItem(f'{name}\n{person}\n{status}')
             item.setData(Qt.ItemDataRole.UserRole, bed)
+            item.setToolTip(name + '\n' + person + '\n' + status)
+            if state == 'free':
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked if int(bed['bed_id']) in self.checked_beds else Qt.CheckState.Unchecked)
+            elif state == 'other':
+                item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                item.setForeground(QColor(colors(self.theme)['ink-subtle']))
             self.bed_list.addItem(item)
             if bed.get('bed_id') == selected_id:
                 self.bed_list.setCurrentItem(item)
         if self.bed_list.count() == 0:
-            item = QListWidgetItem('没有匹配的床位' if query else '暂无已绑定床旁屏的床位')
+            item = QListWidgetItem('没有匹配的床位' if query or self.bed_filter != 'all' else '暂无已绑定床旁屏的床位')
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.bed_list.addItem(item)
+        self.bed_list.blockSignals(False)
+        self.selection_changed(self.bed_list.currentItem())
 
     def selection_changed(self, current, previous=None):
         bed = current.data(Qt.ItemDataRole.UserRole) if current else None
-        owned = {int(c['bed_id']) for c in self.controller.claims.values()}
-        claim = bed.get('claim') if bed else None
-        state = claim if isinstance(claim, str) else (claim or {}).get('state') or (claim or {}).get('status')
-        self.claim_button.setEnabled(bool(bed) and int(bed['bed_id']) not in owned and state != 'other')
+        count = len(self.checked_beds)
+        if not count and bed and self.bed_state(bed) == 'free':
+            count = 1
+        self.claim_button.setText(f'认领选中床位 ({count})')
+        self.claim_button.setEnabled(count > 0)
 
     def claim_selected(self, *_):
         item = self.bed_list.currentItem()
         bed = item.data(Qt.ItemDataRole.UserRole) if item else None
-        if bed and self.claim_button.isEnabled():
-            self.controller.claim(bed)
+        ids = set(self.checked_beds)
+        if not ids and bed and self.bed_state(bed) == 'free':
+            ids.add(int(bed['bed_id']))
+        for row in self.controller.beds:
+            if int(row['bed_id']) in ids and self.bed_state(row) == 'free':
+                self.controller.claim(row)
 
     def claims_changed(self, claims):
         for cid in list(self.tiles):
@@ -488,78 +919,124 @@ class BedsideWindow(QMainWindow):
         for cid, claim in claims.items():
             if cid not in self.tiles:
                 self.tiles[cid] = Tile(self.controller, cid, self.wall, self.decoder_factory)
+                self.tiles[cid].listen_requested.connect(self.toggle_listen)
             bed = next((b for b in self.controller.beds if int(b['bed_id']) == int(claim['bed_id'])), {})
             self.tiles[cid].set_claim(claim, bed)
-        self.summary.setText(f'我的监护床位 · {len(claims)} 张')
+        self.summary.setText(f'我的监护 · {len(claims)}')
         self.empty.setVisible(not claims)
         self.scroll.setVisible(bool(claims))
         self.relayout()
         self.render_beds()
+        self.alerts_changed(self.controller.alerts)
+
+    def toggle_listen(self, cid):
+        target = self.tiles.get(cid)
+        if target is None:
+            return
+        enabled = not target.want_audio
+        for other in self.tiles.values():
+            if other is not target and other.want_audio:
+                other.set_listening(False)
+        target.set_listening(enabled)
 
     def forget_retired(self, tile):
         if tile in self.retired_tiles:
             self.retired_tiles.remove(tile)
 
+    def eventFilter(self, watched, event):
+        if hasattr(self, 'scroll') and watched is self.scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self.layout_timer.start(0)
+        return super().eventFilter(watched, event)
+
     def relayout(self, *_):
-        columns = int(self.columns.currentText() or 2)
-        self.settings.setValue('columns', str(columns))
+        count = len(self.tiles)
+        choice = self.columns.currentText() or '自动'
+        self.settings.setValue('columns', choice)
+        if choice == '自动':
+            width, height = self.scroll.viewport().width(), self.scroll.viewport().height()
+            def usable_area(columns):
+                rows = (count + columns - 1) // columns
+                tile_width = (width - (columns - 1) * 8) / columns - 30
+                tile_height = max(240, (height - (rows - 1) * 8) / rows) - 110
+                area = max(0, min(tile_width, tile_height * 16 / 9)) ** 2
+                scroll = max(0, rows * 240 + (rows - 1) * 8 - height)
+                return area, -scroll, -rows
+            columns = max(range(1, min(4, count) + 1), key=usable_area) if count else 1
+        else:
+            columns = max(1, min(int(choice), count or 1))
+        for n, button in self.column_buttons.items():
+            button.setChecked(n == columns)
+        self.auto_layout_action.setChecked(choice == '自动')
+        rows = (count + columns - 1) // columns
         for row in range(self.grid.rowCount()):
             self.grid.setRowStretch(row, 0)
+        for column in range(self.grid.columnCount()):
+            self.grid.setColumnStretch(column, 0)
+        tile_width = max(1, (self.scroll.viewport().width() - 24 - (columns - 1) * 8) / columns)
+        tile_height = round((tile_width - 2) * 9 / 16) + 2
+        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop if count > 1 else Qt.AlignmentFlag(0))
         for index, tile in enumerate(self.tiles.values()):
             self.grid.addWidget(tile, index // columns, index % columns)
-            tile.setMinimumHeight(240 if columns > 2 else 300)
-        self.grid.setRowStretch(max(1, (len(self.tiles) + columns - 1) // columns), 1)
+            if count > 1:
+                tile.setFixedHeight(tile_height)
+            else:
+                tile.setMinimumHeight(240)
+                tile.setMaximumHeight(16777215)
+            tile.person.setVisible(tile_width >= 270)
+            tile.status.setVisible(tile_width >= 270)
+        for row in range(rows):
+            self.grid.setRowStretch(row, 0 if count > 1 else 1)
+        for column in range(columns):
+            self.grid.setColumnStretch(column, 1)
+        self.wall.setMinimumHeight(rows * (tile_height if count > 1 else 240) + max(0, rows - 1) * 8 + 24)
 
     def alerts_changed(self, snapshots):
         self.alarm_list.clear()
-        keys = set()
-        new_item = None
+        keys, alarming_beds = set(), {}
+        c = colors(self.theme)
         for bed_id, snapshot in snapshots.items():
             bed = next((b for b in self.controller.beds if int(b['bed_id']) == int(bed_id)), {'bed_id': bed_id})
             for alert in alert_entries(snapshot):
                 keys.add((bed_id, alert['key']))
-                item = QListWidgetItem(f"{title(bed)}\n{resident(bed)} · {alert['label']}")
+                alarming_beds[int(bed_id)] = alert['label']
+                item = QListWidgetItem()
                 item.setData(Qt.ItemDataRole.UserRole, bed_id)
+                frame = QFrame()
+                frame.setObjectName('alarmItem')
+                content = QVBoxLayout(frame)
+                content.setContentsMargins(12, 12, 12, 12)
+                content.setSpacing(6)
+                heading = label(alert['label'], 'alarmTitle')
+                heading.setWordWrap(True)
+                heading_row = QHBoxLayout()
+                glyph = label('', 'alarmGlyph')
+                glyph.setFixedSize(32, 32)
+                glyph.setPixmap(icon('bell', '#ffffff', 20).pixmap(20, 20))
+                glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                heading_row.addWidget(glyph)
+                heading_row.addWidget(heading, 1)
+                content.addLayout(heading_row)
+                location = label(title(bed))
+                location.setWordWrap(True)
+                content.addWidget(location)
+                content.addWidget(label(resident(bed), 'muted'))
+                view = QPushButton('查看画面')
+                view.setIcon(icon('eye', c['ink']))
+                view.clicked.connect(lambda _checked=False, bid=bed_id: self.open_alarm_bed(bid))
+                content.addWidget(view)
+                item.setSizeHint(QSize(260, frame.sizeHint().height() + 8))
                 self.alarm_list.addItem(item)
-                if new_item is None and (bed_id, alert['key']) not in self.alert_keys:
-                    new_item = item
-        self.alarm_heading.setText(f'当前报警 · {len(keys)}')
-        if keys - self.alert_keys:
-            QApplication.alert(self, 5000)
-            self.show_alarm_popup(new_item)
+                self.alarm_list.setItemWidget(item, frame)
+        self.alarm_count.setText(str(len(keys)))
+        self.alarm_count.setObjectName('alarmBadge' if keys else 'badge')
+        self.alarm_count.style().unpolish(self.alarm_count)
+        self.alarm_count.style().polish(self.alarm_count)
+        self.alarm_empty.setVisible(not keys)
+        self.alarm_drawer_button.setText(f'报警\n{len(keys)}')
         self.alert_keys = keys
-
-    def show_alarm_popup(self, new_item=None):
-        if getattr(self, 'alarm_popup', None) is not None:
-            self.alarm_popup.close()
-        if not self.alarm_list.count():
-            return
-        first = new_item if new_item is not None else self.alarm_list.item(0)
-        dialog = self.alarm_popup = QDialog(self)
-        dialog.setWindowTitle('床位报警提醒')
-        dialog.setModal(False)
-        box = QVBoxLayout(dialog)
-        heading = label('请及时查看床位报警')
-        heading.setStyleSheet('font-size: 17px; font-weight: 650; color: #b45309;')
-        box.addWidget(heading)
-        box.addWidget(label(first.text()))
-        actions = QHBoxLayout()
-        open_button = QPushButton('查看画面')
-        open_button.setObjectName('primary')
-        bed_id = first.data(Qt.ItemDataRole.UserRole)
-        open_button.clicked.connect(lambda: self.open_alarm_bed(bed_id))
-        open_button.clicked.connect(dialog.close)
-        dismiss = QPushButton('稍后查看')
-        dismiss.clicked.connect(dialog.close)
-        actions.addWidget(open_button)
-        actions.addWidget(dismiss)
-        box.addLayout(actions)
-        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        dialog.finished.connect(self.alarm_popup_closed)
-        dialog.show()
-
-    def alarm_popup_closed(self, *_):
-        self.alarm_popup = None
+        for tile in self.tiles.values():
+            bid = int(tile.claim['bed_id'])
+            tile.set_alarm(bid in alarming_beds, alarming_beds.get(bid, ''))
 
     def open_alarm(self, item):
         self.open_alarm_bed(item.data(Qt.ItemDataRole.UserRole))
@@ -571,18 +1048,29 @@ class BedsideWindow(QMainWindow):
                 if not tile.want_video:
                     tile.toggle_video()
                 self.scroll.ensureWidgetVisible(tile)
-                tile.setStyleSheet('QFrame#card { border: 2px solid #f59e0b; background: white; border-radius: 12px; }')
+                tile.setStyleSheet('QFrame#card { border: 2px solid ' + colors(self.theme)['accent-ink'] + '; border-radius: 10px; }')
                 tile.highlight_timer.start()
                 break
 
     def release_all(self):
-        if self.controller.claims and QMessageBox.question(self, '释放全部床位', '释放后本工作站将停止接收这些床位的画面和报警。是否继续？',
+        if self.controller.claims and QMessageBox.question(self, '释放全部床位', f'确定释放全部 {len(self.controller.claims)} 张床位？释放后本工作站将不再接收这些床位的报警。',
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            for tile in self.tiles.values():
+                tile.stop_video()
             self.controller.release_all()
 
     def logout(self):
-        if QMessageBox.question(self, '退出工作站登录', '退出将释放本工作站的全部床位，是否继续？',
+        if self.isFullScreen() and not request_unlock(self, self.lock):
+            return
+        if QMessageBox.question(self, '更换授权码', '将释放当前全部床位并清除本机登录，然后返回授权码输入页。是否继续？',
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.pages.setEnabled(False)
+            self.change_code.setEnabled(False)
+            self.show_notice('正在停止监护并释放床位，请稍候…')
+            for tile in self.tiles.values():
+                tile.want_video = tile.want_audio = False
+                tile.active_url = ''
+                tile.stop_decoder()
             self.controller.logout()
 
     def save_start_fullscreen(self, enabled):
@@ -596,6 +1084,7 @@ class BedsideWindow(QMainWindow):
             self.auto.blockSignals(True)
             self.auto.setChecked(False)
             self.auto.blockSignals(False)
+            self.auto_action.setChecked(False)
         self.settings.setValue('autostart', bool(enabled and ok))
         self.settings.sync()
 
@@ -715,8 +1204,9 @@ def main(argv=None):
     allow_session_quit(app, window)
     guard = QuitGuard(window)
     app.installEventFilter(guard)
-    icon = Path(__file__).resolve().parents[1] / 'camera_monitor' / 'assets' / 'app-icon.png'
+    icon = Path(__file__).resolve().parent / 'assets' / 'bedside-icon-v2.png'
     if icon.is_file():
+        app.setWindowIcon(QIcon(str(icon)))
         window.setWindowIcon(QIcon(str(icon)))
     window.show()
     if window.auto.isChecked():

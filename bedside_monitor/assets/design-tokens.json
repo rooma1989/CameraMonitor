@@ -1,0 +1,430 @@
+{
+ "name": "床位监护 BedWatch",
+ "version": 1,
+ "color": {
+  "themes": [
+   {
+    "id": "dark",
+    "name": "深色 监控"
+   },
+   {
+    "id": "light",
+    "name": "浅色 医疗"
+   }
+  ],
+  "tokens": [
+   {
+    "name": "bg-000",
+    "value": {
+     "dark": "#0b0f14",
+     "light": "#eef2f6"
+    },
+    "usage": "App ground behind all panels; the video grid area."
+   },
+   {
+    "name": "bg-100",
+    "value": {
+     "dark": "#121821",
+     "light": "#ffffff"
+    },
+    "usage": "Panels: top bar, bed list rail, alarm rail, video tile frame."
+   },
+   {
+    "name": "bg-200",
+    "value": {
+     "dark": "#1a222d",
+     "light": "#f3f6f9"
+    },
+    "usage": "Hover rows, input fields, secondary buttons."
+   },
+   {
+    "name": "bg-300",
+    "value": {
+     "dark": "#232d3a",
+     "light": "#e3ebf3"
+    },
+    "usage": "Selected row, pressed state, segmented control thumb. ink-subtle is 4.4:1 here in both themes: use ink-muted."
+   },
+   {
+    "name": "video-black",
+    "value": {
+     "dark": "#000000",
+     "light": "#000000"
+    },
+    "usage": "Letterbox behind camera frames; never put UI text directly on it without the scrim."
+   },
+   {
+    "name": "scrim",
+    "value": {
+     "dark": "rgba(5, 8, 12, 0.72)",
+     "light": "rgba(5, 8, 12, 0.62)"
+    },
+    "usage": "Overlay strip on top/bottom of a video so labels stay readable over any picture."
+   },
+   {
+    "name": "line",
+    "value": {
+     "dark": "#253040",
+     "light": "#e1e7ee"
+    },
+    "usage": "Hairline dividers between panels and list rows."
+   },
+   {
+    "name": "line-strong",
+    "value": {
+     "dark": "#3a4757",
+     "light": "#848fa0"
+    },
+    "usage": "Control borders (inputs, outline buttons). ≥3:1 against bg-100 in light."
+   },
+   {
+    "name": "ink",
+    "value": {
+     "dark": "#e8edf3",
+     "light": "#1a2533"
+    },
+    "usage": "Primary text on any bg-*. 11.8:1 or better."
+   },
+   {
+    "name": "ink-muted",
+    "value": {
+     "dark": "#a3afbd",
+     "light": "#4a5868"
+    },
+    "usage": "Secondary text: resident names under room, helper text. ≥6.2:1 on any bg-*."
+   },
+   {
+    "name": "ink-subtle",
+    "value": {
+     "dark": "#7d8a99",
+     "light": "#5f6d80"
+    },
+    "usage": "Tertiary text: timestamps, placeholders. Only on bg-000/100/200 (≥4.5:1 in both themes); not on bg-300."
+   },
+   {
+    "name": "accent",
+    "value": {
+     "dark": "#0e7490",
+     "light": "#0e7490"
+    },
+    "usage": "Brand 医疗青 — primary button fill (认领, 我去处理 is alarm-fill instead), brand mark. White text 5.4:1."
+   },
+   {
+    "name": "accent-hover",
+    "value": {
+     "dark": "#0b6a85",
+     "light": "#0b5f77"
+    },
+    "usage": "Primary button hover."
+   },
+   {
+    "name": "accent-ink",
+    "value": {
+     "dark": "#22d3ee",
+     "light": "#0b6a85"
+    },
+    "usage": "Brand cyan as text/icon: selected bed, links, focus ring, brand glyph on dark."
+   },
+   {
+    "name": "accent-soft",
+    "value": {
+     "dark": "rgba(34, 211, 238, 0.14)",
+     "light": "rgba(14, 116, 144, 0.10)"
+    },
+    "usage": "Selected row tint, active segment."
+   },
+   {
+    "name": "ok",
+    "value": {
+     "dark": "#34c77b",
+     "light": "#0f7a45"
+    },
+    "usage": "实时连接 / LIVE dot and text. Never used for alarms."
+   },
+   {
+    "name": "ok-soft",
+    "value": {
+     "dark": "rgba(52, 199, 123, 0.14)",
+     "light": "rgba(15, 122, 69, 0.10)"
+    },
+    "usage": "Background of the connection pill."
+   },
+   {
+    "name": "alarm",
+    "value": {
+     "dark": "#ff5c5c",
+     "light": "#c81e1e"
+    },
+    "usage": "Active alarm: text, icon, tile ring, count badge. Reserved for things a nurse must act on now."
+   },
+   {
+    "name": "alarm-fill",
+    "value": {
+     "dark": "#d92d2d",
+     "light": "#d42a2a"
+    },
+    "usage": "Alarm strip / 响应 button fill with white text (≥4.8:1 both themes)."
+   },
+   {
+    "name": "alarm-soft",
+    "value": {
+     "dark": "rgba(255, 92, 92, 0.12)",
+     "light": "rgba(212, 42, 42, 0.08)"
+    },
+    "usage": "Alarm item and alarm tile background tint."
+   },
+   {
+    "name": "warn",
+    "value": {
+     "dark": "#f5a524",
+     "light": "#9a5400"
+    },
+    "usage": "Lower-priority states: offline camera, signal lost. Dark: amber lighter than alarm; light: deep amber. Never alone—always with a word."
+   },
+   {
+    "name": "warn-soft",
+    "value": {
+     "dark": "rgba(245, 165, 36, 0.12)",
+     "light": "rgba(214, 130, 0, 0.12)"
+    },
+    "usage": "Warning tint behind warn text."
+   },
+   {
+    "name": "danger-ink",
+    "value": {
+     "dark": "#ff8a8a",
+     "light": "#c02626"
+    },
+    "usage": "Destructive action text (释放全部, 退出登录) on dark grounds; distinct from an active alarm by being a ghost button, never filled."
+   },
+   {
+    "name": "on-video",
+    "value": {
+     "dark": "#f2f5f8",
+     "light": "#ffffff"
+    },
+    "usage": "Text on the scrim over a camera picture — same in both themes because video is always dark."
+   },
+   {
+    "name": "on-video-muted",
+    "value": {
+     "dark": "#c3ccd6",
+     "light": "#d0d7e0"
+    },
+    "usage": "Secondary text on the scrim (resident name, 无音频)."
+   },
+   {
+    "name": "ok-on-video",
+    "value": {
+     "dark": "#34c77b",
+     "light": "#3ad283"
+    },
+    "usage": "LIVE dot/text on the scrim; the light theme ok green is too dark there."
+   }
+  ]
+ },
+ "type": {
+  "fonts": [],
+  "families": {
+   "sans": "\"PingFang SC\", \"Microsoft YaHei UI\", \"Microsoft YaHei\", \"Noto Sans SC\", system-ui, sans-serif",
+   "mono": "\"SF Mono\", \"JetBrains Mono\", Consolas, \"Roboto Mono\", monospace",
+   "num": "\"DIN Alternate\", \"Bahnschrift\", \"DIN 2014\", \"Barlow\", \"SF Mono\", Consolas, sans-serif"
+  },
+  "groups": [
+   {
+    "name": "Interface",
+    "family": "sans",
+    "styles": [
+     {
+      "name": "app-title",
+      "fontSize": "18px",
+      "lineHeight": "26px",
+      "fontWeight": 600,
+      "sample": "床位监护",
+      "usage": "Product name in the top bar."
+     },
+     {
+      "name": "section-title",
+      "fontSize": "15px",
+      "lineHeight": "22px",
+      "fontWeight": 600,
+      "sample": "我的监护 · 4",
+      "usage": "Panel headings: 机构床位, 我的监护, 当前报警."
+     },
+     {
+      "name": "tile-title",
+      "fontSize": "14px",
+      "lineHeight": "20px",
+      "fontWeight": 600,
+      "sample": "配建二 · 3F · 316-3",
+      "usage": "Bed label on a video tile and in the bed list."
+     },
+     {
+      "name": "body",
+      "fontSize": "14px",
+      "lineHeight": "22px",
+      "fontWeight": 400,
+      "sample": "魏景禄",
+      "usage": "Default text."
+     },
+     {
+      "name": "label",
+      "fontSize": "13px",
+      "lineHeight": "20px",
+      "fontWeight": 500,
+      "sample": "刷新床位",
+      "usage": "Buttons, chips, segmented control."
+     },
+     {
+      "name": "caption",
+      "fontSize": "12px",
+      "lineHeight": "18px",
+      "fontWeight": 400,
+      "sample": "本工作站监护中",
+      "usage": "Meta text, helper notes, status under a name."
+     },
+     {
+      "name": "alarm-title",
+      "fontSize": "16px",
+      "lineHeight": "24px",
+      "fontWeight": 700,
+      "sample": "床头呼叫",
+      "usage": "Alarm type in the alarm rail and on the tile banner — the loudest text on screen."
+     }
+    ]
+   },
+   {
+    "name": "Numerals",
+    "family": "num",
+    "styles": [
+     {
+      "name": "timer-xl",
+      "fontSize": "64px",
+      "lineHeight": "64px",
+      "fontWeight": 700,
+      "sample": "00:42",
+      "usage": "Elapsed time in the alarm spotlight — the biggest thing on screen during an event."
+     },
+     {
+      "name": "clock",
+      "fontSize": "22px",
+      "lineHeight": "28px",
+      "fontWeight": 600,
+      "sample": "14:32:08",
+      "usage": "Wall clock in the top bar."
+     },
+     {
+      "name": "stat",
+      "fontSize": "20px",
+      "lineHeight": "24px",
+      "fontWeight": 700,
+      "sample": "3",
+      "usage": "Small counts: 今日呼叫, 离床次数."
+     },
+     {
+      "name": "timer",
+      "fontSize": "13px",
+      "lineHeight": "20px",
+      "fontWeight": 600,
+      "sample": "03:12",
+      "usage": "Elapsed time in chips, alarm items, LIVE strips."
+     }
+    ]
+   }
+  ]
+ },
+ "spacing": {
+  "tokens": [
+   {
+    "name": "space-1",
+    "value": "4px",
+    "usage": "Icon-to-text gap, dot-to-label."
+   },
+   {
+    "name": "space-2",
+    "value": "8px",
+    "usage": "Gap between buttons; grid gap between video tiles."
+   },
+   {
+    "name": "space-3",
+    "value": "12px",
+    "usage": "List row padding, tile overlay padding."
+   },
+   {
+    "name": "space-4",
+    "value": "16px",
+    "usage": "Panel inner padding."
+   },
+   {
+    "name": "space-6",
+    "value": "24px",
+    "usage": "Top bar horizontal padding; space between panel sections."
+   },
+   {
+    "name": "space-8",
+    "value": "32px",
+    "usage": "Empty-state padding."
+   }
+  ]
+ },
+ "radius": {
+  "tokens": [
+   {
+    "name": "radius-sm",
+    "value": "4px",
+    "usage": "Badges, checkboxes."
+   },
+   {
+    "name": "radius-md",
+    "value": "6px",
+    "usage": "Buttons, inputs, list rows."
+   },
+   {
+    "name": "radius-lg",
+    "value": "10px",
+    "usage": "Video tiles, panels, alarm items."
+   },
+   {
+    "name": "radius-pill",
+    "value": "999px",
+    "usage": "Status pills, count badges."
+   }
+  ]
+ },
+ "shadow": {
+  "tokens": [
+   {
+    "name": "shadow-alarm",
+    "value": {
+     "dark": "0 0 0 2px #ff5c5c, 0 0 24px rgba(255, 92, 92, 0.35)",
+     "light": "0 0 0 2px #d42a2a, 0 0 20px rgba(212, 42, 42, 0.25)"
+    },
+    "usage": "Ring around a video tile with an active alarm."
+   },
+   {
+    "name": "shadow-focus",
+    "value": {
+     "dark": "0 0 0 2px #22d3ee",
+     "light": "0 0 0 2px #0b6a85"
+    },
+    "usage": "Keyboard focus ring on every control."
+   },
+   {
+    "name": "shadow-menu",
+    "value": {
+     "dark": "0 8px 24px rgba(0, 0, 0, 0.5)",
+     "light": "0 8px 24px rgba(16, 24, 40, 0.12)"
+    },
+    "usage": "Dropdown menus (设置)."
+   },
+   {
+    "name": "shadow-panel",
+    "value": {
+     "dark": "none",
+     "light": "0 1px 2px rgba(16, 24, 40, 0.06)"
+    },
+    "usage": "Light theme only: lifts white panels and tiles off the grey ground."
+   }
+  ]
+ }
+}

@@ -4,7 +4,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
-from PySide6.QtCore import QCoreApplication, QEvent, QSettings
+from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt
 from PySide6.QtWidgets import QApplication, QPushButton
 from bedside_monitor.api import ApiError
 from bedside_monitor.app import BedsideWindow, Tile
@@ -115,13 +115,17 @@ class AuditUiTests(UiFixture):
         self.assertIn('释放', self.window.claim_notice.text())
         self.window.show_notice('其他临时消息')
         self.assertIn('释放', self.window.claim_notice.text())
-    def test_new_alarm_popup_targets_new_alarm_bed(self):
+    def test_new_alarm_stays_in_list_and_opens_correct_bed_without_popup(self):
         self.base.login(); self.c._claims([claim(id=8, claim_id=8, bed_id=11)])
         self.c._alerts([{'bed_id': 10, 'call': {'show': True, 'record_id': 1}}])
         self.c._alerts([{'bed_id': 11, 'call': {'show': True, 'record_id': 2}}])
+        APP.processEvents()
+        self.assertIsNone(getattr(self.window,'alarm_popup',None))
         tile = self.window.tiles[8]; tile.want_video = False
-        next(b for b in self.window.alarm_popup.findChildren(QPushButton) if b.text() == '查看画面').click()
-        self.assertTrue(tile.want_video, 'popup must open the new alarm, not the first row')
+        item=next(self.window.alarm_list.item(i) for i in range(self.window.alarm_list.count())
+                  if self.window.alarm_list.item(i).data(Qt.ItemDataRole.UserRole)==11)
+        self.window.open_alarm(item)
+        self.assertTrue(tile.want_video, 'right-hand alarm must open its bed')
     def test_highlight_expires_and_retired_widget_reference_is_removed(self):
         self.base.login(); tile = self.window.tiles[7]
         self.window.open_alarm_bed(10)
