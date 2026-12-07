@@ -428,6 +428,8 @@ class Tile(QFrame):
         return f'报警已结束，是否保留该视频？{self.keep_remaining} 秒后停止画面'
 
     def keep_tick(self):
+        if self.keep_remaining <= 0:
+            return   # 没有进行中的提示（已点“保留”或已取消）
         if self.retiring or not self.want_video:
             self.cancel_keep_prompt()
             return
