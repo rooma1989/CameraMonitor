@@ -16,7 +16,7 @@ from camera_monitor.autostart import failure_message
 from camera_monitor.choices import ChoiceButton
 from .api import BedsideClient, DEFAULT_BASE_URL
 from .autostart import BedsideAutoStart
-from .state import title as original_title, resident, alert_entries, claim_id, playback_url, unavailable
+from .state import title as original_title, resident, alert_entries, claim_id, playback_url, unavailable, bed_claim_state
 from .sync import Controller
 from .video import BedsideDecoder
 from .audio import AudioOutput
@@ -133,8 +133,8 @@ class Tile(QFrame):
         self.toggle.setToolTip('停止画面，继续接收报警')
         self.toggle.clicked.connect(self.toggle_video)
         self.release_button = QPushButton('释放')
-        self.release_button.setToolTip('释放床位')
-        self.release_button.clicked.connect(self.confirm_release)
+        self.release_button.setToolTip('释放床位（与取消左侧勾选等效）')
+        self.release_button.clicked.connect(self.release)
         self.listen_button = QPushButton('收听')
         self.listen_button.setToolTip('收听这张床的实时声音；一次只收听一张床')
         self.listen_button.clicked.connect(lambda: self.listen_requested.emit(self.cid))
@@ -370,12 +370,6 @@ class Tile(QFrame):
             widget.update()
         self.update_badge()
 
-    def confirm_release(self):
-        if QMessageBox.question(self, '释放床位', '确定释放这张床位？释放后本站将停止接收该床位的画面和报警。',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-            self.release()
-
     def release(self):
         self.stop_video()
         self.controller.release(self.cid)
@@ -421,8 +415,11 @@ class BedsideWindow(QMainWindow):
         self.theme = str(settings.value('theme', 'dark'))
         if self.theme not in ('dark', 'light'):
             self.theme = 'dark'
-        self.checked_beds = set()
         self.bed_filter = 'all'
+        self.rendering_beds = False
+        self.render_pending = False
+        self.dismissed_losses = set()
+        self.current_losses = {}
         self.drawer_open = False
         self.setStyleSheet(stylesheet(self.theme))
         root = QWidget()
@@ -538,10 +535,21 @@ class BedsideWindow(QMainWindow):
         self.notice.setWordWrap(True)
         self.notice.hide()
         outer.addWidget(self.notice)
+        self.claim_bar = QFrame()
+        self.claim_bar.setObjectName('claimBar')
+        claim_row = QHBoxLayout(self.claim_bar)
+        claim_row.setContentsMargins(0, 0, 0, 0)
+        claim_row.setSpacing(0)
         self.claim_notice = label('', 'claimNotice')
         self.claim_notice.setWordWrap(True)
-        self.claim_notice.hide()
-        outer.addWidget(self.claim_notice)
+        claim_row.addWidget(self.claim_notice, 1)
+        self.claim_close = QPushButton('关闭')
+        self.claim_close.setObjectName('claimClose')
+        self.claim_close.setToolTip('关闭这条提示（不影响认领）')
+        self.claim_close.clicked.connect(self.dismiss_claim_notice)
+        claim_row.addWidget(self.claim_close)
+        self.claim_bar.hide()
+        outer.addWidget(self.claim_bar)
         self.pages = QStackedWidget()
         outer.addWidget(self.pages, 1)
         self.build_login()
@@ -553,6 +561,7 @@ class BedsideWindow(QMainWindow):
         controller.alerts_changed.connect(self.alerts_changed)
         controller.notice.connect(self.show_notice)
         controller.lost_claims_changed.connect(self.lost_claims_changed)
+        controller.pending_changed.connect(self.schedule_render_beds)
         controller.session_changed.connect(self.session_changed)
         controller.connection_changed.connect(self.connection_changed)
         controller.busy_changed.connect(self.login_busy)
@@ -628,18 +637,22 @@ class BedsideWindow(QMainWindow):
             chips.addWidget(button)
             self.filter_buttons[key] = button
         side.addLayout(chips)
+        bulk = QHBoxLayout()
+        bulk.setSpacing(6)
+        self.claim_all_button = QPushButton('全部认领')
+        self.claim_all_button.setToolTip('认领所有无人占用的床位')
+        self.claim_all_button.clicked.connect(self.claim_all)
+        self.cancel_all_button = QPushButton('全部取消')
+        self.cancel_all_button.setToolTip('释放本站全部已认领床位')
+        self.cancel_all_button.clicked.connect(self.release_all)
+        bulk.addWidget(self.claim_all_button)
+        bulk.addWidget(self.cancel_all_button)
+        side.addLayout(bulk)
         self.bed_list = QListWidget()
         self.bed_list.setItemDelegate(BedListDelegate(self.avatar_cache, lambda: self.theme, self.bed_list))
-        self.bed_list.itemDoubleClicked.connect(self.claim_selected)
         self.bed_list.currentItemChanged.connect(self.selection_changed)
         self.bed_list.itemChanged.connect(self.bed_checked)
         side.addWidget(self.bed_list, 1)
-        self.claim_button = QPushButton('认领选中床位 (0)')
-        self.claim_button.setObjectName('primary')
-        self.claim_button.setMinimumHeight(40)
-        self.claim_button.clicked.connect(self.claim_selected)
-        self.claim_button.setEnabled(False)
-        side.addWidget(self.claim_button)
         layout.addWidget(sidebar)
         self.center = center = QWidget()
         center.setMinimumWidth(0)
@@ -673,7 +686,7 @@ class BedsideWindow(QMainWindow):
         self.auto_layout_action = self.settings_menu.addAction('自动布局')
         self.auto_layout_action.setCheckable(True)
         self.auto_layout_action.setChecked(saved == '自动')
-        self.auto_layout_action.triggered.connect(lambda: self.columns.setCurrentIndex(0))
+        self.auto_layout_action.triggered.connect(lambda _checked=False: self.choose_columns(0))
         segment = QFrame()
         segment.setObjectName('segment')
         segments = QHBoxLayout(segment)
@@ -685,17 +698,13 @@ class BedsideWindow(QMainWindow):
             button.setObjectName('segmentButton')
             button.setCheckable(True)
             button.setAccessibleName(f'每行 {n} 个画面')
-            button.clicked.connect(lambda _checked=False, count=n: self.columns.setCurrentIndex(count))
+            button.clicked.connect(lambda _checked=False, count=n: self.choose_columns(count))
             segments.addWidget(button)
             self.column_buttons[n] = button
         controls.addWidget(segment)
         self.refresh_button = QPushButton('刷新')
         self.refresh_button.clicked.connect(self.refresh_beds)
         controls.addWidget(self.refresh_button)
-        release_all = QPushButton('释放全部')
-        release_all.setObjectName('danger')
-        release_all.clicked.connect(self.release_all)
-        controls.addWidget(release_all)
         middle.addWidget(toolbar)
         self.focus_hint = label('', 'subtle')
         self.focus_hint.setWordWrap(True)
@@ -818,15 +827,42 @@ class BedsideWindow(QMainWindow):
         self.render_beds()
 
     def bed_checked(self, item):
+        """护工勾选=认领，取消勾选=释放。程序重建列表时不会走到这里（见 rendering_beds）。"""
         bed = item.data(Qt.ItemDataRole.UserRole)
-        if not bed:
+        if self.rendering_beds or not isinstance(bed, dict):
             return
         bid = int(bed['bed_id'])
-        if item.checkState() == Qt.CheckState.Checked:
-            self.checked_beds.add(bid)
-        else:
-            self.checked_beds.discard(bid)
-        self.selection_changed(self.bed_list.currentItem(), from_user=False)
+        mine = {int(c['bed_id']): cid for cid, c in self.controller.claims.items()}
+        wanted = item.checkState() == Qt.CheckState.Checked
+        if bid in self.controller.in_flight():
+            pass
+        elif wanted and bid not in mine and self.bed_state(bed) == 'free':
+            self.controller.claim(bed)
+        elif not wanted and bid in mine:
+            tile = self.tiles.get(mine[bid])
+            if tile is not None:
+                tile.release()
+            else:
+                self.controller.release(mine[bid])
+        # 无论请求是否发出，都按控制器的真实状态重画，失败/被拒时勾选自动回到原样。
+        self.schedule_render_beds()
+
+    def schedule_render_beds(self):
+        if not self.quitting and not self.render_pending:
+            self.render_pending = True
+            QTimer.singleShot(0, self.flush_render_beds)
+
+    def flush_render_beds(self):
+        self.render_pending = False
+        if not self.quitting:
+            self.render_beds()
+
+    def claim_all(self):
+        self.controller.claim_all()
+
+    def choose_columns(self, index):
+        self.columns.setCurrentIndex(index)
+        self.relayout()  # 点已选项时下拉框不发信号，需手动刷新按钮勾选状态
 
     def refresh_beds(self):
         self.refresh_button.setEnabled(False)
@@ -855,19 +891,25 @@ class BedsideWindow(QMainWindow):
             name = str(profile.get('name') or '工作站')
             self.account_button.setText(name[:10])
             self.account_info.setText(name)
-            self.checked_beds.clear()
             self.notice.hide()
         else:
             self.institution.setText('护理工作站')
             self.account_button.setText('工作站')
             self.account_info.setText('护理工作站')
-            self.checked_beds.clear()
             self.pages.setEnabled(True)
             self.change_code.setEnabled(True)
 
     def lost_claims_changed(self, losses):
-        self.claim_notice.setText('\n'.join(row['message'] for row in losses.values()))
-        self.claim_notice.setVisible(bool(losses))
+        self.current_losses = {cid: row['message'] for cid, row in losses.items()}
+        shown = [m for cid, m in self.current_losses.items() if (cid, m) not in self.dismissed_losses]
+        self.claim_notice.setText('\n'.join(shown))
+        self.claim_notice.setVisible(bool(shown))
+        self.claim_bar.setVisible(bool(shown))
+
+    def dismiss_claim_notice(self):
+        self.dismissed_losses.update(self.current_losses.items())
+        self.claim_notice.hide()
+        self.claim_bar.hide()
 
     def show_notice(self, text):
         self.notice.setText(text)
@@ -885,21 +927,19 @@ class BedsideWindow(QMainWindow):
         self.claims_changed(self.controller.claims)
 
     def bed_state(self, bed):
-        if int(bed['bed_id']) in {int(c['bed_id']) for c in self.controller.claims.values()}:
-            return 'mine'
-        claim = bed.get('claim') or {}
-        state = claim if isinstance(claim, str) else claim.get('state') or claim.get('status')
-        return 'other' if state == 'other' else 'free'
+        return bed_claim_state(bed, {int(c['bed_id']) for c in self.controller.claims.values()})
 
     def render_beds(self):
         self.avatar_cache.set_beds(self.controller.beds)
         selected = self.bed_list.currentItem()
         selected_id = (selected.data(Qt.ItemDataRole.UserRole) or {}).get('bed_id') if selected else None
+        scroll = self.bed_list.verticalScrollBar().value()
+        flight = self.controller.in_flight()
+        self.rendering_beds = True
         self.bed_list.blockSignals(True)
         self.bed_list.clear()
         query = self.search.text().strip().casefold()
         available = {int(b['bed_id']) for b in self.controller.beds if self.bed_state(b) == 'free'}
-        self.checked_beds.intersection_update(available)
         self.bed_count.setText(str(len(self.controller.beds)))
         mine_count = sum(self.bed_state(b) == 'mine' for b in self.controller.beds)
         self.filter_buttons['mine'].setText(f'本站 {mine_count}')
@@ -918,15 +958,23 @@ class BedsideWindow(QMainWindow):
             status = '本站' if state == 'mine' else ('已认领 · ' + str(claim.get('profile_name') or '其他工作站') if isinstance(claim, dict) else '其他工作站') if state == 'other' else '未认领'
             if state == 'mine':
                 status += ' · 在线' if (bed.get('device') or {}).get('online') else ' · 离线'
+            busy = flight.get(int(bed['bed_id']))
+            if busy:
+                status = '认领中…' if busy == 'claim' else '释放中…'
             text = f"{name}\n{person} · {info['demographics']}\n{info['care']}\n{status}"
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, bed)
             item.setData(int(Qt.ItemDataRole.UserRole) + 1, status)
             item.setData(int(Qt.ItemDataRole.UserRole) + 3, state)
             item.setToolTip(text)
-            if state == 'free':
-                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                item.setCheckState(Qt.CheckState.Checked if int(bed['bed_id']) in self.checked_beds else Qt.CheckState.Unchecked)
+            if state in ('free', 'mine'):
+                # 勾选状态以控制器的认领集合和在途集合为准；在途时显示半选并禁止再点。
+                if busy:
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(Qt.CheckState.PartiallyChecked)
+                else:
+                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                    item.setCheckState(Qt.CheckState.Checked if state == 'mine' else Qt.CheckState.Unchecked)
             elif state == 'other':
                 item.setFlags(Qt.ItemFlag.ItemIsEnabled)
                 item.setForeground(QColor(colors(self.theme)['ink-subtle']))
@@ -938,7 +986,11 @@ class BedsideWindow(QMainWindow):
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.bed_list.addItem(item)
         self.bed_list.blockSignals(False)
-        self.selection_changed(self.bed_list.currentItem(), from_user=False)
+        self.rendering_beds = False
+        self.bed_list.verticalScrollBar().setValue(scroll)
+        self.claim_all_button.setEnabled(any(self.bed_state(b) == 'free' and int(b['bed_id']) not in flight
+                                             for b in self.controller.beds))
+        self.cancel_all_button.setEnabled(bool(self.controller.claims) and 'release' not in flight.values())
 
     def repaint_beds(self, _url):
         if not self.quitting:
@@ -948,21 +1000,6 @@ class BedsideWindow(QMainWindow):
         bed = current.data(Qt.ItemDataRole.UserRole) if current else None
         if bed and from_user:
             self.select_bed(int(bed['bed_id']))
-        count = len(self.checked_beds)
-        if not count and bed and self.bed_state(bed) == 'free':
-            count = 1
-        self.claim_button.setText(f'认领选中床位 ({count})')
-        self.claim_button.setEnabled(count > 0)
-
-    def claim_selected(self, *_):
-        item = self.bed_list.currentItem()
-        bed = item.data(Qt.ItemDataRole.UserRole) if item else None
-        ids = set(self.checked_beds)
-        if not ids and bed and self.bed_state(bed) == 'free':
-            ids.add(int(bed['bed_id']))
-        for row in self.controller.beds:
-            if int(row['bed_id']) in ids and self.bed_state(row) == 'free':
-                self.controller.claim(row)
 
     def claims_changed(self, claims):
         for cid in list(self.tiles):
@@ -1120,12 +1157,18 @@ class BedsideWindow(QMainWindow):
                 return area, -scroll, -rows
             columns = max(range(1, min(4, count) + 1), key=usable_area) if count else 1
         else:
-            columns = max(1, min(int(choice), count or 1))
+            # 手动列数不受画面数限制：画面少于列数时靠左上排列，剩余格子留空。
+            columns = int(choice)
+        focused = self.focus_bed is not None
+        # 自动模式不高亮任何数字；手动模式只反映护工自己的选择。
         for n, button in self.column_buttons.items():
-            button.setChecked(n == columns)
-            button.setEnabled(self.focus_bed is None)
-        self.auto_layout_action.setEnabled(self.focus_bed is None)
+            button.setChecked(choice != '自动' and n == int(choice))
+            button.setEnabled(not focused)
+            button.setToolTip('报警放大中，暂不能调整每行数量' if focused else f'每行 {n} 个画面')
+        self.auto_layout_action.setEnabled(not focused)
         self.auto_layout_action.setChecked(choice == '自动')
+        self.auto_layout_action.setToolTip('报警放大中，暂不能调整布局' if focused else '')
+        fill = count == 1 and (choice == '自动' or focused)
         rows = (count + columns - 1) // columns
         for row in range(self.grid.rowCount()):
             self.grid.setRowStretch(row, 0)
@@ -1133,10 +1176,10 @@ class BedsideWindow(QMainWindow):
             self.grid.setColumnStretch(column, 0)
         tile_width = max(1, (self.scroll.viewport().width() - 24 - (columns - 1) * 8) / columns)
         tile_height = round((tile_width - 2) * 9 / 16) + 2
-        self.grid.setAlignment(Qt.AlignmentFlag.AlignTop if count > 1 else Qt.AlignmentFlag(0))
+        self.grid.setAlignment(Qt.AlignmentFlag(0) if fill else Qt.AlignmentFlag.AlignTop)
         for index, tile in enumerate(visible):
             self.grid.addWidget(tile, index // columns, index % columns)
-            if count > 1:
+            if not fill:
                 tile.setFixedHeight(tile_height)
             else:
                 tile.setMinimumHeight(240)
@@ -1144,10 +1187,10 @@ class BedsideWindow(QMainWindow):
             tile.person.setVisible(tile_width >= 270)
             tile.status.setVisible(tile_width >= 270)
         for row in range(rows):
-            self.grid.setRowStretch(row, 0 if count > 1 else 1)
+            self.grid.setRowStretch(row, 1 if fill else 0)
         for column in range(columns):
             self.grid.setColumnStretch(column, 1)
-        self.wall.setMinimumHeight(rows * (tile_height if count > 1 else 240) + max(0, rows - 1) * 8 + 24)
+        self.wall.setMinimumHeight(rows * (240 if fill else tile_height) + max(0, rows - 1) * 8 + 24)
 
     def alerts_changed(self, snapshots):
         self.alarm_list.clear()
@@ -1192,7 +1235,7 @@ class BedsideWindow(QMainWindow):
                 break
 
     def release_all(self):
-        if self.controller.claims and QMessageBox.question(self, '释放全部床位', f'确定释放全部 {len(self.controller.claims)} 张床位？释放后本工作站将不再接收这些床位的报警。',
+        if self.controller.claims and QMessageBox.question(self, '全部取消认领', f'确定释放全部 {len(self.controller.claims)} 张床位？释放后本工作站将不再接收这些床位的报警，下次登录也不会自动认领。',
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
             for tile in self.tiles.values():
                 tile.stop_video()

@@ -78,10 +78,10 @@ class UiContracts(unittest.TestCase):
         self.assertEqual(self.window.alarm_list.count(), 1)
         self.window.search.setText('202')
         self.assertEqual(self.window.bed_list.count(), 2)
-        self.window.bed_list.setCurrentRow(1)
-        self.assertFalse(self.window.claim_button.isEnabled())
-        self.window.bed_list.setCurrentRow(0)
-        self.assertTrue(self.window.claim_button.isEnabled())
+        free, other = self.window.bed_list.item(0), self.window.bed_list.item(1)
+        self.assertTrue(free.flags() & Qt.ItemFlag.ItemIsUserCheckable)
+        self.assertEqual(free.checkState(), Qt.CheckState.Unchecked)
+        self.assertFalse(other.flags() & Qt.ItemFlag.ItemIsUserCheckable)
 
     def test_revoked_claim_immediately_removes_video_and_alarm(self):
         self.controller._message({'type': 'claim_state', 'id': 7, 'bed_id': 10, 'status': 0, 'state': 'released'})

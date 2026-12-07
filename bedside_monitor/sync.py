@@ -1,6 +1,7 @@
 """Qt 主线程保持长连接；阻塞 HTTP 在单独线程执行，不阻塞视频和界面。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
 import queue
@@ -13,7 +14,13 @@ from camera_monitor.cloud_channel import CloudChannel, channel_url
 from camera_monitor.credentials import CredentialError
 from . import __version__
 from .api import ApiError, BedsideClient, PERMANENT_FAILURES
-from .state import SessionStore, active_claim, claim_id, device_ip, route_ip, title
+from .state import (SessionStore, active_claim, bed_claim_state, claim_id, device_ip, occupant_name,
+                    route_ip, timeout_release, title)
+
+# 断网被后台释放后的自动认回：最多尝试这么多次，间隔指数退避，避免后台持续拒绝时死循环。
+RECLAIM_MAX_ATTEMPTS = 6
+RECLAIM_BASE_DELAY = 5
+RECLAIM_MAX_DELAY = 60
 
 
 class Requests(QThread):
@@ -85,6 +92,7 @@ class Controller(QObject):
     busy_changed = Signal(bool)
     exit_ready = Signal()
     lost_claims_changed = Signal(object)
+    pending_changed = Signal()
 
     def __init__(self, client, settings, store=None, parent=None, clock=time.monotonic,
                  worker=None, channel_factory=BedsideChannel, ip_resolver=route_ip):
@@ -116,6 +124,10 @@ class Controller(QObject):
         self.released_ids = set()
         self.intentional_releases = set()
         self.lost_claims = {}
+        self.claim_origin = {}   # bed_id -> user/first/restore/auto，决定成功或失败后是否改记忆
+        self.reclaim = {}        # bed_id -> 心跳超时后等待自动认回的状态
+        self.restore_pending = False
+        self.restore_notes = []
         self.login_retry_at = None
         self.login_attempt = 0
         self.persisted_token = ''
@@ -161,6 +173,59 @@ class Controller(QObject):
         if kind == 'quit' and self.exit_worker is not None:
             worker = self.exit_worker
         worker.submit(tag, fn, args, priority)
+        if kind.startswith(('claim:', 'release:')) or kind == 'release-all':
+            self.pending_changed.emit()
+
+    def in_flight(self):
+        """在途的认领/释放请求：bed_id -> 'claim' | 'release'，界面据此显示进行中并防重复点击。"""
+        result = {}
+        for context in self.pending.values():
+            kind = context['kind']
+            if kind.startswith('claim:'):
+                result[int(kind[6:])] = 'claim'
+            elif kind.startswith('release:'):
+                bed = self.claims.get(int(kind[8:]), {}).get('bed_id')
+                if bed:
+                    result[int(bed)] = 'release'
+            elif kind == 'release-all':
+                result.update({int(c['bed_id']): 'release' for c in self.claims.values()})
+        return result
+
+    # ---- 意向床位记忆：按档案 id 保存在本机 QSettings，仅主动操作才会改动 ----
+    def _intent_key(self):
+        pid = self.profile.get('id') if isinstance(self.profile, dict) else None
+        if pid in (None, ''):
+            digest = hashlib.sha256((self.uid + '\0' + self.auth_code).encode()).hexdigest()[:16]
+            return f'beds/h{digest}'
+        return f'beds/{pid}'
+
+    def intent(self):
+        """返回记住的床位集合；从未记录过返回 None（空集合表示明确记录为“一张也不认领”）。"""
+        raw = self.settings.value(self._intent_key(), None)
+        if raw is None:
+            return None
+        try:
+            rows = json.loads(raw) if isinstance(raw, str) else raw
+            return {int(v) for v in rows} if isinstance(rows, (list, tuple)) else None
+        except (ValueError, TypeError):
+            return None
+
+    def _save_intent(self, ids):
+        self.settings.setValue(self._intent_key(), json.dumps(sorted(int(v) for v in ids)))
+        self.settings.sync()
+
+    def _remember(self, bed_id):
+        self._save_intent((self.intent() or set()) | {int(bed_id)})
+
+    def _forget(self, bed_id):
+        self.reclaim.pop(int(bed_id), None)
+        memory = self.intent()
+        if memory is not None and int(bed_id) in memory:
+            self._save_intent(memory - {int(bed_id)})
+
+    def _note(self, text):
+        self.restore_notes.append(text)
+        self.notice.emit('\n'.join(self.restore_notes))
 
     def login(self, auth_code):
         if self.logging_out or self.closing:
@@ -171,6 +236,11 @@ class Controller(QObject):
             return
         self.epoch += 1
         self.pending.clear()
+        self.claim_origin.clear()
+        self.reclaim.clear()
+        self.restore_pending = True
+        self.restore_notes = []
+        self.pending_changed.emit()
         self.worker.discard_pending()
         if self.renewal_worker is not self.worker:
             self.renewal_worker.discard_pending()
@@ -210,19 +280,33 @@ class Controller(QObject):
     def heartbeat_payload(self):
         return dict(pc_lan_ip=self.local_ip, claim_ids=list(self.claims))
 
-    def claim(self, bed):
+    def claim(self, bed, origin='user'):
+        """发起认领；origin: user=护工主动，first=首次登录全部认领，restore=按记忆恢复，auto=断网后自动认回。"""
         if not self.logged_in or self.logging_out or self.closing:
-            return
+            return False
         ip = self._ip(device_ip(bed))
         if not ip:
             self.notice.emit('未找到通往床旁屏的网络，请先连接机构局域网。')
-            return
+            return False
         if self.claims and self.local_ip and ip != self.local_ip:
             self.notice.emit('此床旁屏使用了不同网络，请让所有床旁屏与电脑连接同一局域网后再认领。')
-            return
+            return False
         self.local_ip = ip
-        self._request(f"claim:{int(bed['bed_id'])}", self.client.claim,
-                      (self.token, int(bed['bed_id']), ip), 2)
+        bed_id = int(bed['bed_id'])
+        self.claim_origin[bed_id] = origin
+        self._request(f"claim:{bed_id}", self.client.claim, (self.token, bed_id, ip), 2)
+        return True
+
+    def claim_all(self):
+        """全部认领：对所有无人占用、未认领且无在途请求的床逐张认领（复用按床去重的请求）。"""
+        mine = {int(c['bed_id']) for c in self.claims.values()}
+        busy = self.in_flight()
+        count = 0
+        for bed in list(self.beds):
+            bid = int(bed['bed_id'])
+            if bid not in busy and bed_claim_state(bed, mine) == 'free' and self.claim(bed):
+                count += 1
+        return count
 
     def release(self, cid):
         self.intentional_releases.add(int(cid))
@@ -289,8 +373,73 @@ class Controller(QObject):
             self._request('alerts', self.client.alerts, (self.token,), 3)
         if now - self.last_beds >= 10:
             self.refresh()
+        self._process_reclaims(now)
+
+    def _process_reclaims(self, now):
+        busy = self.in_flight()
+        memory = self.intent() or set()
+        for bed_id, state in list(self.reclaim.items()):
+            if bed_id not in memory:
+                self.reclaim.pop(bed_id, None)
+            elif bed_id in busy or now < state['next_at']:
+                continue
+            elif any(int(c['bed_id']) == bed_id for c in self.claims.values()):
+                self.reclaim.pop(bed_id, None)
+            else:
+                bed = next((b for b in self.beds if int(b['bed_id']) == bed_id), None) or state['bed']
+                if not self.claim(bed, origin='auto'):
+                    self._reclaim_failed(bed_id, now)
+
+    def _reclaim_failed(self, bed_id, now=None):
+        state = self.reclaim.get(bed_id)
+        if state is None:
+            return
+        state['attempts'] += 1
+        if state['attempts'] >= RECLAIM_MAX_ATTEMPTS:
+            self.reclaim.pop(bed_id, None)
+            self._lost_message(state, '自动重新认领多次未成功，请手动勾选认领，或联系管理员。')
+            return
+        delay = min(RECLAIM_MAX_DELAY, RECLAIM_BASE_DELAY * 2 ** (state['attempts'] - 1))
+        state['next_at'] = (self.clock() if now is None else now) + delay
+
+    def _lost_message(self, state, suffix):
+        lost = self.lost_claims.get(state.get('cid'))
+        if lost is not None:
+            lost['message'] = f"{lost['label']}：{suffix}"
+            self.lost_claims_changed.emit(dict(self.lost_claims))
+            self.notice.emit(lost['message'])
+
+    def _restore(self):
+        """登录后第一份床位列表：按记忆恢复；没有记忆（此授权码首次在本机使用）则认领全部无人占用的床。"""
+        memory = self.intent()
+        mine = {int(c['bed_id']) for c in self.claims.values()}
+        by_id = {int(b['bed_id']): b for b in self.beds}
+        self.restore_notes = []
+        if memory is None:
+            for bed in self.beds:
+                if bed_claim_state(bed, mine) == 'free':
+                    self.claim(bed, origin='first')
+            return
+        missing = 0
+        for bed_id in sorted(memory - mine):
+            bed = by_id.get(bed_id)
+            if bed is None:
+                self._forget(bed_id)
+                missing += 1
+            elif bed_claim_state(bed, mine) == 'other':
+                self._note(f"{title(bed)}被{occupant_name(bed.get('claim'))}占用，暂未认领。")
+            else:
+                self.claim(bed, origin='restore')
+        if missing:
+            self._note(f'有 {missing} 张记住的床位已不在机构床位列表中，已从自动认领中移除。')
 
     def _result(self, tag, data):
+        try:
+            self._handle_result(tag, data)
+        finally:
+            self.pending_changed.emit()
+
+    def _handle_result(self, tag, data):
         context = self.pending.pop(tag, None)
         if not context or context['epoch'] != self.epoch:
             return
@@ -325,6 +474,9 @@ class Controller(QObject):
             rows = data.get('beds', [])
             self.beds = [b for b in rows if isinstance(b, dict) and b.get('bed_id')]
             self.beds_changed.emit(self.beds)
+            if self.restore_pending and self.beds:
+                self.restore_pending = False
+                self._restore()
             # 屏换IP或由离线恢复时重新取权威凭据；不把列表里的占用信息当播放授权。
             for cid in list(self.claims):
                 self.refresh_claim(cid)
@@ -334,16 +486,24 @@ class Controller(QObject):
                 current = self.claims.get(cid, {})
                 if current.get('revision') != context.get('revision') and data.get('revision') != current.get('revision'):
                     return
+            if kind.startswith('claim:'):
+                bed_id = int(kind.split(':')[1])
+                if self.claim_origin.pop(bed_id, 'user') in ('user', 'first'):
+                    self._remember(bed_id)
             self._claims([data])
             if kind.startswith('claim:'):
                 self.refresh()
         elif kind.startswith('release:'):
             cid = int(kind.split(':')[1])
+            if self.claims.get(cid, {}).get('bed_id'):
+                self._forget(self.claims[cid]['bed_id'])
             self.released_ids.add(cid)
             self.claims.pop(cid, None)
             self._emit_claims()
             self.refresh()
         elif kind == 'release-all':
+            self._save_intent(set())
+            self.reclaim.clear()
             self.released_ids.update(self.claims)
             self.claims.clear()
             self._emit_claims()
@@ -361,6 +521,38 @@ class Controller(QObject):
             self._alerts(data.get('alerts', []), replace=True)
 
     def _failure(self, tag, error):
+        try:
+            self._handle_failure(tag, error)
+        finally:
+            self.pending_changed.emit()
+
+    def _claim_failed(self, bed_id, error):
+        origin = self.claim_origin.pop(bed_id, 'user')
+        code = error.failure_code
+        bed = next((b for b in self.beds if int(b['bed_id']) == bed_id), None)
+        label = title(bed) if bed else f'床位 {bed_id}'
+        if code == 'BED_CLAIMED':
+            text = f'{label}被{occupant_name(error.occupant)}占用，未能认领。'
+        else:
+            text = f'{label}：{error}'
+        if code == 'BED_NOT_FOUND':
+            self._forget(bed_id)
+        if origin == 'auto':
+            state = self.reclaim.get(bed_id)
+            if code == 'BED_CLAIMED' and state is not None:
+                self.reclaim.pop(bed_id, None)
+                self._lost_message(state, f'已被{occupant_name(error.occupant)}占用，未能自动认回，请联系对方或选择其他床位。')
+            elif code == 'BED_NOT_FOUND':
+                if state is not None:
+                    self._lost_message(state, '床位已变更或未绑定床旁屏，已取消自动认回。')
+            else:
+                self._reclaim_failed(bed_id)
+        elif origin in ('restore', 'first'):
+            self._note(text)
+        else:
+            self.notice.emit(text)
+
+    def _handle_failure(self, tag, error):
         context = self.pending.pop(tag, None)
         if not context or context['epoch'] != self.epoch:
             return
@@ -387,6 +579,8 @@ class Controller(QObject):
             self._revoke('已退出登录；暂未收到释放确认，认领将在心跳超时后自动释放。')
             if self.closing:
                 self._finish_quit()
+        elif kind.startswith('claim:'):
+            self._claim_failed(int(kind.split(':')[1]), error)
         else:
             if kind.startswith('release:'):
                 self.intentional_releases.discard(int(kind.split(':')[1]))
@@ -480,7 +674,7 @@ class Controller(QObject):
         for row in rows:
             cid = claim_id(row)
             if not active_claim(row):
-                self._lost_claim(cid)
+                self._lost_claim(cid, row)
                 fresh.pop(cid, None)
                 continue
             if cid in self.released_ids:
@@ -498,16 +692,25 @@ class Controller(QObject):
                 for lost_id, lost in list(self.lost_claims.items()):
                     if lost.get('bed_id') == merged['bed_id']:
                         self.lost_claims.pop(lost_id)
+                self.reclaim.pop(int(merged['bed_id']), None)
         self.claims = fresh
         self.lost_claims_changed.emit(dict(self.lost_claims))
         self._emit_claims()
 
-    def _lost_claim(self, cid):
+    def _lost_claim(self, cid, row=None):
         previous = self.claims.pop(cid, None)
         if previous and cid not in self.intentional_releases and not self.closing:
             bed = next((b for b in self.beds if b.get('bed_id') == previous.get('bed_id')), previous)
-            message = f'{title(bed)}：认领已被释放或到期，画面和报警已停止。请确认后手动重新认领；如为管理员释放，请联系管理员。'
-            self.lost_claims[cid] = dict(bed_id=previous.get('bed_id'), message=message)
+            bed_id = int(previous.get('bed_id') or 0)
+            label = title(bed)
+            auto = bed_id and timeout_release(row) and bed_id in (self.intent() or set())
+            if auto:
+                message = f'{label}：因网络中断或心跳超时，认领被后台释放，画面和报警已停止；正在自动重新认领…'
+                self.reclaim[bed_id] = dict(attempts=0, next_at=self.clock(), cid=cid,
+                                            bed=dict(bed_id=bed_id, device_ip=previous.get('device_ip')))
+            else:
+                message = f'{label}：认领已被释放或到期，画面和报警已停止。请确认后手动重新认领；如为管理员释放，请联系管理员。'
+            self.lost_claims[cid] = dict(bed_id=previous.get('bed_id'), message=message, label=label)
             self.notice.emit(message)
         self.released_ids.add(cid)
         self.lost_claims_changed.emit(dict(self.lost_claims))
@@ -546,6 +749,9 @@ class Controller(QObject):
             self.channel.stop()
         self.claims.clear()
         self.alerts.clear()
+        self.reclaim.clear()
+        self.claim_origin.clear()
+        self.restore_pending = False
         self.token = ''
         self.auth_code = ''
         self.beds = []

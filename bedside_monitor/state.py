@@ -93,6 +93,34 @@ def active_claim(claim):
         and claim.get('state') not in (0, '0', 'released', 'not_found', 'expired', 'revoked') and claim.get('grant_state') != 'released'
 
 
+def bed_claim_state(bed, mine_ids):
+    """mine=本站已认领；other=被其他工作站占用；free=无人占用。"""
+    if int(bed['bed_id']) in mine_ids:
+        return 'mine'
+    claim = bed.get('claim') or {}
+    state = claim if isinstance(claim, str) else claim.get('state') or claim.get('status')
+    return 'other' if state == 'other' else 'free'
+
+
+def occupant_name(source):
+    """从占用者信息中取显示名；不读取其他字段。"""
+    if isinstance(source, dict):
+        for key in ('profile_name', 'name', 'workstation_name'):
+            if source.get(key):
+                return str(source[key])
+    return '其他工作站'
+
+
+def timeout_release(row):
+    """后台因心跳超时（断网/睡眠）释放的认领；管理员强制释放等其他原因返回 False。"""
+    if not isinstance(row, dict):
+        return False
+    reason = str(row.get('release_reason') or '')
+    if reason:
+        return reason == 'heartbeat_timeout'
+    return 'expired' in (row.get('state'), row.get('status'))
+
+
 def title(bed):
     components = [bed.get('build_name') or bed.get('building_name')]
     components += [bed.get(k) for k in ('floor_name', 'room_name', 'bed_name')]

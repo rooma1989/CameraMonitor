@@ -55,24 +55,20 @@ class DesignTests(UiFixture):
         self.settle()
         self.assertTrue(self.window.alarm_panel.isVisible())
 
-    def test_checked_beds_survive_filters_and_only_free_beds_are_claimed(self):
+    def test_checkbox_claims_free_beds_only_and_survives_filters(self):
         self.base.login()
         self.c.beds = [dict(bed_id=i, room_name=str(i), device={'online': True},
                             claim={'state': state})
                        for i, state in ((10, 'mine'), (11, 'free'), (12, 'free'), (13, 'other'))]
         self.window.render_beds()
-        for i in range(self.window.bed_list.count()):
-            item = self.window.bed_list.item(i)
-            if item.data(Qt.ItemDataRole.UserRole)['bed_id'] in (11, 12):
-                item.setCheckState(Qt.CheckState.Checked)
-        self.window.filter_buttons['mine'].click()
-        self.assertEqual(self.window.bed_list.count(), 1)
-        self.window.filter_buttons['free'].click()
-        self.assertEqual(self.window.bed_list.count(), 2)
-        self.assertTrue(all(self.window.bed_list.item(i).checkState() == Qt.CheckState.Checked for i in range(2)))
-        self.window.claim_button.click()
+        flags = {self.window.bed_list.item(i).data(Qt.ItemDataRole.UserRole)['bed_id']: self.window.bed_list.item(i)
+                 for i in range(self.window.bed_list.count())}
+        self.assertEqual(flags[10].checkState(), Qt.CheckState.Checked)
+        self.assertFalse(flags[13].flags() & Qt.ItemFlag.ItemIsUserCheckable)
+        flags[11].setCheckState(Qt.CheckState.Checked)
+        self.window.filter_buttons['mine'].click(); self.window.filter_buttons['free'].click()
         self.assertIsNotNone(self.base.tag('claim:11'))
-        self.assertIsNotNone(self.base.tag('claim:12'))
+        self.assertIsNone(self.base.tag('claim:12'))
         self.assertIsNone(self.base.tag('claim:13'))
 
     def test_alarm_highlight_survives_theme_switch_without_starting_audio(self):

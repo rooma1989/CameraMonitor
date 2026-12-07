@@ -47,6 +47,8 @@ QLabel#badge { background: %(bg-300)s; color: %(ink-muted)s; border-radius: 10px
 QLabel#alarmBadge { background: %(alarm-fill)s; color: white; border-radius: 10px; padding: 2px 6px; font-weight: 700; }
 QLabel#brandMark { background: %(accent)s; border-radius: 6px; padding: 4px; }
 QLabel#notice { background: %(warn-soft)s; color: %(warn)s; padding: 12px; }
+QFrame#claimBar { background: %(alarm-soft)s; }
+QPushButton#claimClose { background: transparent; border: 1px solid %(alarm)s; color: %(alarm)s; margin: 8px 12px; }
 QLabel#claimNotice { background: %(alarm-soft)s; color: %(alarm)s; padding: 12px; font-weight: 600; }
 QLabel#connection { background: %(bg-200)s; color: %(ink-muted)s; border-radius: 12px; padding: 4px 10px; font-size: 12px; }
 QLabel#connection[online="true"] { background: %(ok-soft)s; color: %(ok)s; }
@@ -67,6 +69,8 @@ QToolButton[menuRole="settings"]::menu-indicator { image: none; width: 0; height
 QToolButton[menuRole="account"] { padding-right: 20px; }
 QPushButton#segmentButton { background: transparent; border: none; padding: 2px 6px; min-width: 20px; min-height: 22px; color: %(ink-muted)s; }
 QPushButton#segmentButton:checked { background: %(bg-300)s; color: %(ink)s; }
+QPushButton#segmentButton:disabled { background: transparent; color: %(ink-subtle)s; text-decoration: line-through; }
+QPushButton#segmentButton:checked:disabled { background: %(bg-200)s; color: %(ink-subtle)s; }
 QPushButton#chip { background: transparent; border: 1px solid %(line-strong)s; border-radius: 13px; padding: 2px 8px; font-size: 12px; }
 QPushButton#chip:checked { background: %(accent-soft)s; border-color: %(accent-soft)s; color: %(accent-ink)s; }
 QLineEdit { background: %(bg-200)s; border: 1px solid %(line-strong)s; border-radius: 6px; padding: 8px; selection-background-color: %(accent)s; color: %(ink)s; }
