@@ -15,6 +15,14 @@ from test_bedside_ui import PreviewDecoder
 
 APP = QApplication.instance() or QApplication([])
 
+
+def video_packet(frame):
+    """最小的“视频包”替身：解码出给定的帧；未开启录像时录像调度不会读取其他字段。"""
+    from types import SimpleNamespace
+    return SimpleNamespace(stream=SimpleNamespace(type='video'), decode=lambda: [frame], size=1,
+                           dts=None, pts=None, time_base=None, is_keyframe=False)
+
+
 class ControllerFixture(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory(); self.addCleanup(self.folder.cleanup)
@@ -171,7 +179,7 @@ class DecoderAuditTests(unittest.TestCase):
         codec = SimpleNamespace(thread_count=0, skip_frame='DEFAULT', flags=0)
         source = Mock(); source.__enter__ = Mock(return_value=source); source.__exit__ = Mock(return_value=False)
         source.streams.video = [SimpleNamespace(thread_type='', codec_context=codec)]
-        source.decode.return_value = [frame]
+        source.demux.return_value = [video_packet(frame)]   # 解码器始终按包读取（录像开关随时生效）
         notices, pending_frames = [], []
         def recovery(text):
             notices.append(text)
@@ -200,13 +208,13 @@ class DecoderAuditTests(unittest.TestCase):
             src = Mock(); src.__enter__ = Mock(return_value=src); src.__exit__ = Mock(return_value=False)
             src.streams.video = [SimpleNamespace(thread_type='', codec_context=codec)]
             if len(opened) == 1:
-                src.decode.return_value = [frame(0), frame(1)]
+                src.demux.return_value = [video_packet(frame(0)), video_packet(frame(1))]
             else:
                 def frames():
-                    yield frame(0)
-                    yield frame(1)
+                    yield video_packet(frame(0))
+                    yield video_packet(frame(1))
                     observed.append('second-session-third-frame'); d.cancel.set()
-                src.decode.side_effect = lambda *_: frames()
+                src.demux.side_effect = lambda *_: frames()
             return src
         with patch('bedside_monitor.video.av.open', side_effect=source), \
              patch('bedside_monitor.video.time.monotonic', side_effect=[0, 3, 4, 7]), \

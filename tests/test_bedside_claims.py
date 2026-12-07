@@ -270,7 +270,9 @@ class ReclaimTests(MemoryFixture):
         self.sign_in(claims=[claim()], beds=[bed(10)])
         self.c._claims([self.expired()]); self.c.tick()
         self.worker.failure.emit(self.tag('claim:10'), ApiError('BED_CLAIMED', 409, {'occupant': {'profile_name': '二楼'}}))
-        self.assertNotIn(7, self.c.lost_claims, '占用不再出现在顶部横条')
+        # 评审后改回：本机失去了床且被他人占用时保留顶部红条，但文案不含占用方信息
+        self.assertIn('已被他人调取', self.c.lost_claims[7]['message'])
+        self.assertNotIn('二楼', self.c.lost_claims[7]['message'])
         self.assertIn(10, self.c.occupied)
         self.now += 100; self.c.tick()
         self.assertEqual(kinds(self.c, 'claim:'), [])

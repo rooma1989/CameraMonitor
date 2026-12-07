@@ -263,7 +263,7 @@ class BedListDelegate(QStyledItemDelegate):
         painter.restore()
         lines = [((index.data(Qt.ItemDataRole.DisplayRole) or '').split('\n')[0], 14, True, None),
                  (identity_line(bed), 13, False, None),
-                 (summary['care'] + ' · ' + str(index.data(int(Qt.ItemDataRole.UserRole)+1) or ''), 12, False, None)]
+                 (' · '.join(v for v in (summary['care'], str(index.data(int(Qt.ItemDataRole.UserRole)+1) or '')) if v), 12, False, None)]
         occupied = index.data(int(Qt.ItemDataRole.UserRole) + 4)
         if occupied:
             lines.append((str(occupied), 12, True, c['warn']))

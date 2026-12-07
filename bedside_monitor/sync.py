@@ -577,8 +577,8 @@ class Controller(QObject):
             state = self.reclaim.get(bed_id)
             if code == 'BED_CLAIMED' and state is not None:
                 self.reclaim.pop(bed_id, None)
-                if self.lost_claims.pop(state.get('cid'), None) is not None:
-                    self.lost_claims_changed.emit(dict(self.lost_claims))
+                # 本机失去了床且被他人占用：保留顶部红条（不含占用方信息），可关闭。
+                self._lost_message(state, '床头屏已被他人调取，未能自动认回，画面和报警已停止')
             elif code == 'BED_NOT_FOUND':
                 if state is not None:
                     self._lost_message(state, '床位已变更或未绑定床旁屏，已取消自动认回。')

@@ -20,14 +20,14 @@ def live_options(listen=False):
 
 class BedsideDecoder(Decoder):
     audio_state = Signal(str)
-    recording_state = Signal(str)   # 录像失败的简短中文提示
+    recording_state = Signal(str)   # 录像状态提示（失败/暂停等简短中文），空串表示已恢复
+    recording_active = Signal(bool)  # 当前是否正在写录像文件
 
     def __init__(self, *args, listen=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.listen = listen
         self._rec_lock = threading.Lock()
         self._rec_spec, self._rec_gen = None, 0
-        self.legacy_path = False   # True=正在走纯视频解码路径，无法中途开始录像
         self.pcm = PcmBuffer()
 
     def set_recording(self, spec):
@@ -45,13 +45,9 @@ class BedsideDecoder(Decoder):
         self.recording_state.emit(text)
 
     def _frames(self, source, video, audio):
-        if audio is None and self._recording_state()[1] is None:
-            # 不录像且不收听：保持已验证的纯视频解码路径。
-            self.legacy_path = True
-            yield from source.decode(video)
-            return
-        self.legacy_path = False   # 已走 demux 路径，之后可随时开关录像而无需重连
-        session = RecordingSession(video, audio, self._recording_state, self._recording_failed)
+        # 始终按包读取再解码：录像开关随时生效，无需为开启录像而重连。
+        session = RecordingSession(video, audio, self._recording_state, self._recording_failed,
+                                   on_active=self.recording_active.emit)
         resampler = av.AudioResampler(format='s16', layout='mono', rate=16000) if audio is not None else None
         audio_ready = False
         try:
@@ -60,7 +56,7 @@ class BedsideDecoder(Decoder):
                     return
                 if packet.stream.type == 'video':
                     frames = packet.decode()
-                    session.video(packet)   # 先解码再 remux：录像会改写包的时间戳
+                    session.video(packet)   # 先解码再交给录像：写盘线程会改写包的时间戳
                     yield from frames
                 elif resampler is not None:
                     try:

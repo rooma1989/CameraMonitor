@@ -168,7 +168,12 @@ class FilePlayer(QThread):
                 self.failed.emit('无法播放这个录像文件，文件可能已损坏或被移动。')
 
 
+MAX_ROWS = 2000
+
+
 class HistoryDialog(QDialog):
+    scanned = Signal(int, object)
+
     def __init__(self, directory, parent=None):
         super().__init__(parent)
         self.setWindowTitle('录像历史')
@@ -176,6 +181,9 @@ class HistoryDialog(QDialog):
         self.resize(1100, 640)
         self.directory = str(directory)
         self.rows, self.shown = [], []
+        self.scan_token = 0
+        self.scanning = False
+        self.scanned.connect(self.scan_done)
         self.player = None
         self.duration = 0.0
         self.dragging = False
@@ -272,9 +280,22 @@ class HistoryDialog(QDialog):
             self.directory = str(directory)
         self.reload()
 
-    def reload(self):
-        self.rows = list_recordings(self.directory)
-        self.where.setText('保存位置：' + self.directory)
+    def reload(self, wait=False):
+        """目录扫描放到后台线程（录像多时不卡界面）；筛选只在内存列表上做。"""
+        self.scan_token += 1
+        token, directory = self.scan_token, self.directory
+        self.where.setText('保存位置：' + directory)
+        self.scanning = True
+        self.apply_filter()
+        if wait:
+            self.scan_done(token, list_recordings(directory))
+            return
+        threading.Thread(target=lambda: self.scanned.emit(token, list_recordings(directory)), daemon=True).start()
+
+    def scan_done(self, token, rows):
+        if token != self.scan_token:
+            return   # 过期的扫描结果（目录已换或又刷新过）
+        self.rows, self.scanning = rows, False
         self.apply_filter()
 
     def current_filter(self):
@@ -287,7 +308,9 @@ class HistoryDialog(QDialog):
 
     def apply_filter(self, *_):
         keyword, start, end = self.current_filter()
-        self.shown = filter_recordings(self.rows, keyword, start, end)
+        matched = filter_recordings(self.rows, keyword, start, end)
+        truncated = len(matched) > MAX_ROWS
+        self.shown = matched[:MAX_ROWS]
         self.table.setRowCount(len(self.shown))
         for index, row in enumerate(self.shown):
             for column, text in enumerate((row['started'].strftime('%Y-%m-%d %H:%M:%S'), row['name'], row['place'],
@@ -295,7 +318,9 @@ class HistoryDialog(QDialog):
                 item = QTableWidgetItem(text)
                 item.setToolTip(row['path'])
                 self.table.setItem(index, column, item)
-        if not Path(self.directory).is_dir():
+        if self.scanning and not self.rows:
+            text = '正在读取录像…'
+        elif not Path(self.directory).is_dir():
             text = '录像保存位置不存在或无法访问。开启“录制视频”后会自动创建。'
         elif not self.rows:
             text = '还没有录像。在设置中打开“录制视频”后，这里会出现录像。'
@@ -303,6 +328,10 @@ class HistoryDialog(QDialog):
             text = '没有符合条件的录像，请调整姓名或日期。'
         else:
             text = ''
+        if truncated:
+            self.where.setText(f'保存位置：{self.directory}　（仅显示最近 {MAX_ROWS} 条，可用日期筛选缩小范围）')
+        else:
+            self.where.setText('保存位置：' + self.directory)
         self.empty.setText(text)
         self.empty.setVisible(bool(text))
         self.table.setVisible(not text or bool(self.shown))
@@ -347,7 +376,7 @@ class HistoryDialog(QDialog):
                 except (RuntimeError, TypeError):
                     pass
             player.stop()
-            player.wait(3000)
+            player.wait()   # 等线程真正结束再销毁，避免“线程仍在运行时被销毁”
             player.deleteLater()
         self.pause_button.setEnabled(False)
         self.slider.setEnabled(False)

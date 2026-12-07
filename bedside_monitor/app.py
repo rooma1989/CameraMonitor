@@ -25,7 +25,8 @@ from .design import colors, stylesheet, icon
 from .widgets import AlarmCard, AlarmList
 from .residents import AvatarCache, BedListDelegate, resident_summary, identity_line, occupied_text, resident_name
 from .attention import AttentionPolicy, ALARM_TYPES
-from .recording import RecordingSpec, default_directory, cleanup_old, DEFAULT_RETENTION_DAYS
+from .recording import (RecordingSpec, default_directory, cleanup_old, DEFAULT_RETENTION_DAYS, DiskGuard,
+                        SPACE_TEXT, MIN_FREE_BYTES)
 
 
 
@@ -120,6 +121,7 @@ class Tile(QFrame):
         self.decoder_live = False
         self.decoder_status = '正在连接床旁屏…'
         self.recording_dir = None     # 非空=开启本机录像
+        self.disk_guard = None
         self.record_name = self.record_place = self.record_note = ''
         self.setProperty('alarm', False)
         layout = QVBoxLayout(self)
@@ -141,8 +143,12 @@ class Tile(QFrame):
         self.heading.setStyleSheet('font-weight: 600; font-size: 14px;')
         self.person = label('', 'muted')
         self.live = label('连接中…', 'live')
+        self.rec_badge = label('● 录像中', 'recBadge')
+        self.rec_badge.setStyleSheet('color: #ef4444; font-size: 12px; font-weight: 600;')
+        self.rec_badge.hide()
         header.addWidget(self.heading)
         header.addWidget(self.person, 1)
+        header.addWidget(self.rec_badge)
         header.addWidget(self.live)
         overlay.addWidget(self.header_strip)
         overlay.addStretch(1)
@@ -239,7 +245,7 @@ class Tile(QFrame):
     def recording_spec(self):
         if not self.recording_dir or not self.want_video or not self.active_url or self.retiring:
             return None
-        return RecordingSpec(self.recording_dir, self.record_name, self.record_place)
+        return RecordingSpec(self.recording_dir, self.record_name, self.record_place, self.disk_guard)
 
     def set_recording_dir(self, directory):
         self.recording_dir = directory or None
@@ -247,22 +253,22 @@ class Tile(QFrame):
         self.apply_recording()
 
     def apply_recording(self):
-        """把期望的录像状态交给解码线程；解码线程还在纯视频路径时重连一次以切到可录像路径。"""
+        """把期望的录像状态交给解码线程（解码线程始终按包读取，开关随时生效，无需重连）。"""
         decoder = self.decoder
         if decoder is None or not hasattr(decoder, 'set_recording'):
             return
         spec = self.recording_spec()
         if spec is None:
             self.record_note = ''
+            self.rec_badge.hide()
         decoder.set_recording(spec)
-        if spec is not None and getattr(decoder, 'legacy_path', False) and decoder.isRunning() \
-                and not self.restart_pending and not self.retiring:
-            self.restart_pending = True
-            self.stop_decoder()
 
     def recording_failed(self, text):
-        self.record_note = text
+        self.record_note = text   # 空串=已恢复，提示自动清除
         self.update_status()
+
+    def recording_active(self, active):
+        self.rec_badge.setVisible(bool(active) and not self.retiring)
 
     def start_decoder(self):
         if not self.active_url or self.retiring or self.decoder is not None:
@@ -291,6 +297,8 @@ class Tile(QFrame):
             decoder.audio_state.connect(lambda state: current(self.audio_state, state))
         if hasattr(decoder, 'recording_state'):
             decoder.recording_state.connect(lambda text: current(self.recording_failed, text))
+        if hasattr(decoder, 'recording_active'):
+            decoder.recording_active.connect(lambda on: current(self.recording_active, on))
         self.decoder.finished.connect(self.decoder_finished)
         self.decoder.start()
 
@@ -308,6 +316,7 @@ class Tile(QFrame):
     def decoder_finished(self):
         finished = self.decoder
         self.decoder = None
+        self.rec_badge.hide()
         if finished:
             finished.deleteLater()
         if self.retiring:
@@ -433,6 +442,11 @@ class Tile(QFrame):
         if self.retiring or not self.want_video:
             self.cancel_keep_prompt()
             return
+        if self.isHidden():
+            # 报警放大时本格不可见：暂停倒计时，重新可见后再从头开始。
+            self.keep_remaining = KEEP_SECONDS
+            self.keep_label.setText(self.keep_text())
+            return
         self.keep_remaining -= 1
         if self.keep_remaining <= 0:
             self.cancel_keep_prompt()
@@ -511,6 +525,7 @@ class Tile(QFrame):
 
 class BedsideWindow(QMainWindow):
     shutdown_complete = Signal()
+    space_paused_changed = Signal(bool)
     def __init__(self, controller, settings, autostart=None, decoder_factory=BedsideDecoder):
         super().__init__()
         self.controller, self.settings = controller, settings
@@ -626,6 +641,8 @@ class BedsideWindow(QMainWindow):
         self.recording_days = min(3650, max(1, days))
         self.history_dialog = None
         self.cleanup_running = False
+        self.disk_guard = DiskGuard(on_change=self.space_paused_changed.emit)
+        self.space_paused_changed.connect(self.show_space_paused)
         self.record_action = self.settings_menu.addAction('录制视频')
         self.record_action.setCheckable(True)
         self.record_action.setChecked(self.recording_enabled)
@@ -714,6 +731,10 @@ class BedsideWindow(QMainWindow):
         self.cleanup_timer.timeout.connect(self.run_cleanup)
         self.cleanup_timer.start()
         QTimer.singleShot(0, self.run_cleanup)
+        self.space_timer = QTimer(self)
+        self.space_timer.setInterval(5 * 60 * 1000)
+        self.space_timer.timeout.connect(self.run_space_check)
+        self.space_timer.start()
         self.close_timer = QTimer(self)
         self.close_timer.setInterval(100)
         self.close_timer.timeout.connect(self.finish_close)
@@ -1102,15 +1123,14 @@ class BedsideWindow(QMainWindow):
                 continue
             if self.bed_filter != 'all' and state != self.bed_filter:
                 continue
-            claim = bed.get('claim') or {}
-            status = '本站' if state == 'mine' else ('已认领 · ' + str(claim.get('profile_name') or '其他工作站') if isinstance(claim, dict) else '其他工作站') if state == 'other' else '未认领'
+            status = '本站' if state == 'mine' else '' if state == 'other' else '未认领'
             if state == 'mine':
                 status += ' · 在线' if (bed.get('device') or {}).get('online') else ' · 离线'
             busy = flight.get(int(bed['bed_id']))
             if busy:
                 status = '认领中…' if busy == 'claim' else '释放中…'
             occupied = occupied_text(bed) if state == 'other' or (state == 'free' and int(bed['bed_id']) in self.controller.occupied) else ''
-            lines = [card_title(bed), identity_line(bed), info['care'], status] + ([occupied] if occupied else [])
+            lines = [card_title(bed), identity_line(bed), info['care']] + ([status] if status else []) + ([occupied] if occupied else [])
             item = QListWidgetItem('\n'.join(lines))
             item.setData(Qt.ItemDataRole.UserRole, bed)
             item.setData(int(Qt.ItemDataRole.UserRole) + 1, status)
@@ -1163,6 +1183,7 @@ class BedsideWindow(QMainWindow):
             if cid not in self.tiles:
                 self.tiles[cid] = Tile(self.controller, cid, self.wall, self.decoder_factory)
                 self.tiles[cid].recording_dir = self.recording_target()
+                self.tiles[cid].disk_guard = self.disk_guard
                 self.tiles[cid].listen_requested.connect(self.toggle_listen)
                 self.tiles[cid].selected.connect(self.select_bed)
                 self.tiles[cid].playback_changed.connect(self.follow_audio)
@@ -1194,7 +1215,35 @@ class BedsideWindow(QMainWindow):
     def recording_target(self):
         return self.recording_dir if self.recording_enabled else None
 
+    def recording_intro(self):
+        """第一次开启录像时说明一次保存位置、保留天数和空间策略。"""
+        QMessageBox.information(self, '本机录像说明',
+            f'录像将保存在：\n{self.recording_dir}\n\n'
+            f'· 默认保留 {self.recording_days} 天，到期自动删除；\n'
+            f'· 保存位置所在磁盘剩余空间低于 {MIN_FREE_BYTES // 1024 ** 3}GB 时，会自动从最旧的录像开始删除；'
+            '仍不够则暂停录像，空间恢复后自动继续；\n'
+            '· 保存位置和保留天数都可以在“设置”里修改。')
+
+    def show_space_paused(self, paused):
+        if paused:
+            self.show_notice(SPACE_TEXT)
+        elif self.notice.text() == SPACE_TEXT:
+            self.notice.hide()
+
+    def run_space_check(self):
+        """每 5 分钟在后台检查一次剩余空间（仅录像开启时）；不足时从最旧的录像开始删。"""
+        if not self.recording_enabled or self.quitting:
+            return None
+        directory, guard = self.recording_dir, self.disk_guard
+        thread = threading.Thread(target=lambda: guard.ensure(directory), daemon=True)
+        thread.start()
+        return thread
+
     def set_recording_enabled(self, enabled):
+        if enabled and not self.recording_enabled and str(self.settings.value('recording/intro_shown', False)).lower() not in ('1', 'true'):
+            self.settings.setValue('recording/intro_shown', True)
+            self.settings.sync()
+            self.recording_intro()
         self.recording_enabled = bool(enabled)
         self.settings.setValue('recording/enabled', self.recording_enabled)
         self.settings.sync()
@@ -1219,8 +1268,15 @@ class BedsideWindow(QMainWindow):
     def choose_retention_days(self):
         days, ok = QInputDialog.getInt(self, '录像保留天数', '超过多少天的录像会被自动删除（1–3650）：',
                                        self.recording_days, 1, 3650)
-        if ok:
-            self.set_retention_days(days)
+        if not ok:
+            return
+        if days < self.recording_days:
+            count = cleanup_old(self.recording_dir, days, dry_run=True)
+            if count and QMessageBox.question(self, '缩短保留天数', f'改为保留 {days} 天后，将立即删除 {count} 个更早的录像，无法恢复。是否继续？',
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+        self.set_retention_days(days)
 
     def set_retention_days(self, days):
         self.recording_days = min(3650, max(1, int(days)))

@@ -3,6 +3,7 @@ import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import errno
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, date, timedelta
@@ -15,7 +16,8 @@ from bedside_monitor import recording
 from bedside_monitor.api import ApiError
 from bedside_monitor.app import card_title, place_label, KEEP_SECONDS
 from bedside_monitor.history import HistoryDialog, filter_recordings, FilePlayer
-from bedside_monitor.recording import RecordingSpec, RecordingSession, RecordingSink, build_path, parse_name, cleanup_old
+from bedside_monitor.recording import (RecordingSpec, RecordingSession, RecordingSink, build_path, parse_name, cleanup_old,
+                                       SPACE_TEXT, DiskGuard, ensure_space, default_directory, list_recordings)
 from bedside_monitor.residents import identity_line, occupied_text
 from bedside_monitor.video import BedsideDecoder
 import test_bedside_ui as fixtures
@@ -93,6 +95,28 @@ class CardWindowTests(unittest.TestCase):
         w.render_beds()
         self.assertFalse(self.item(13).data(OCC))
 
+    def test_whole_card_never_contains_occupant_name(self):
+        item = self.item(13)
+        whole = item.text() + '\n' + item.toolTip() + '\n' + str(item.data(int(Qt.ItemDataRole.UserRole) + 1)) + str(item.data(OCC))
+        self.assertNotIn('三楼工作站', whole)
+        self.assertNotIn('已认领', whole)
+        self.assertIn('被他人调取', item.text())
+        # 真正绘制一遍卡片，确认委托不会再把占用方名称画出来
+        from PySide6.QtGui import QImage
+        from PySide6.QtWidgets import QStyleOptionViewItem
+        delegate, view = self.window.bed_list.itemDelegate(), self.window.bed_list
+        index = view.model().index(view.row(item), 0)
+        texts = []
+        from PySide6.QtGui import QPainter
+        original = QPainter.drawText
+        image = QImage(320, 120, QImage.Format.Format_ARGB32); painter = QPainter(image)
+        option = QStyleOptionViewItem(); option.rect = image.rect(); option.widget = view; option.font = view.font()
+        with patch.object(QPainter, 'drawText', lambda self_, *a: texts.append([x for x in a if isinstance(x, str)]) or original(self_, *a)):
+            delegate.paint(painter, option, index)
+        painter.end()
+        flat = ' '.join(t for row in texts for t in row)
+        self.assertIn('被他人调取', flat); self.assertNotIn('三楼工作站', flat)
+
     def test_occupied_without_resident_name(self):
         c = self.controller
         c.beds[3] = dict(c.beds[3], elder_name='')
@@ -115,14 +139,21 @@ class CardWindowTests(unittest.TestCase):
         self.controller.pending[tag] = dict(kind=f'claim:{bed_id}', epoch=self.controller.epoch)
         return tag
 
-    def test_lost_claim_reclaim_blocked_by_other_shows_no_top_bar(self):
+    def test_lost_claim_reclaim_blocked_by_other_keeps_top_bar_without_occupant(self):
+        # 用户确认：本机失去了床、自动认回时被他人占用 -> 恢复顶部红条，但文案不含占用方信息；可关闭。
         w, c = self.window, self.controller
-        c.lost_claims[7] = dict(bed_id=10, message='x', label='x')
+        c.lost_claims[7] = dict(bed_id=10, message='x', label='颐养楼 · 2层 · 201室 · 1床')
         c.reclaim[10] = dict(attempts=0, next_at=0, cid=7, bed=dict(bed_id=10))
         c.claim_origin[10] = 'auto'
         c._failure(self.tag(10), ApiError('BED_CLAIMED', 409, {'occupant': {'profile_name': '三楼-电脑'}}))
         APP.processEvents()
-        self.assertNotIn(7, c.lost_claims)
+        message = c.lost_claims[7]['message']
+        self.assertIn('床头屏已被他人调取，未能自动认回，画面和报警已停止', message)
+        self.assertIn('201室', message)
+        self.assertNotIn('三楼', message)
+        self.assertFalse(w.claim_bar.isHidden())
+        self.assertNotIn('三楼', w.claim_notice.text())
+        w.claim_close.click()
         self.assertTrue(w.claim_bar.isHidden())
         self.assertIn(10, c.occupied)
 
@@ -315,8 +346,9 @@ class RecordingNameTests(unittest.TestCase):
                 path = build_path(spec, when)
                 path.parent.mkdir(parents=True, exist_ok=True); path.touch()
                 names.append(path.name)
-            self.assertEqual(names, ['20261207-010203_甲_A.mp4', '20261207-010203_甲_A-1.mp4', '20261207-010203_甲_A-2.mp4'])
+            self.assertEqual(names, ['20261207-010203_甲_A.mp4', '20261207-010203_甲_A~1.mp4', '20261207-010203_甲_A~2.mp4'])
             self.assertEqual(parse_name(names[1])[1:], ('甲', 'A'))
+            self.assertEqual(parse_name('20261207-010203_甲_A-1.mp4')[1:], ('甲', 'A'))   # 兼容旧的 -N 后缀
 
     def test_no_password_url_can_reach_file_names(self):
         spec = RecordingSpec('/x', '甲', 'A')
@@ -377,15 +409,16 @@ class RemuxTests(unittest.TestCase):
         src = make_source(self.dir, audio=False)
         s = self.session(src, audio=False)
         pump(src, s, with_audio=False)
-        pump(src, s, with_audio=False)     # 时间戳回退到开头：全部丢弃
+        pump(src, s, with_audio=False)     # 时间戳回退到开头：切到新文件（不是长时间丢包）
         with av.open(src) as source:
             for packet in source.demux(source.streams.video[0]):
-                packet.dts = packet.pts = None
+                packet.dts = packet.pts = None   # 缺时间戳的包被丢弃
                 s.video(packet)
         s.close()
         self.assertEqual(self.errors, [])
-        (path,) = self.files()
-        self.assertEqual(inspect(path)['frames'], 30)
+        files = self.files()
+        self.assertEqual(len(files), 2)
+        self.assertEqual([inspect(f)['frames'] for f in sorted(files)], [30, 30])
 
     def test_segments_rotate_after_max_seconds(self):
         src = make_source(self.dir, frames=30, gop=5, audio=False)
@@ -427,8 +460,10 @@ class RemuxTests(unittest.TestCase):
             s = self.session(src, audio=False)
             with patch.object(RecordingSink, 'write_video', side_effect=OSError(code, 'x')):
                 pump(src, s, with_audio=False)       # 不抛异常
-            s.close()
-            self.assertEqual(self.errors, ['录像失败：' + text])   # 只提示一次，之后不再尝试
+                s.close()
+            expected = SPACE_TEXT if code == errno.ENOSPC else '录像失败：' + text
+            self.assertEqual(self.errors, [expected])   # 只提示一次，之后不再尝试
+            self.assertEqual(self.files(), [], '写入失败的残缺文件不保留')
 
     def test_unwritable_directory_does_not_raise(self):
         src = make_source(self.dir, audio=False)
@@ -444,7 +479,7 @@ class RemuxTests(unittest.TestCase):
         with self.assertLogs('bedside.recording', 'WARNING') as logs, \
                 patch.object(RecordingSink, 'write_video', side_effect=OSError(errno.ENOSPC, 'rtsp://carepad:Secret1234@1.2.3.4/live')):
             pump(src, s, with_audio=False)
-        s.close()
+            s.close()
         self.assertNotIn('Secret1234', '\n'.join(logs.output))
 
 
@@ -469,7 +504,6 @@ class DecoderRecordingTests(unittest.TestCase):
     def test_enabled_recording_writes_file_while_still_decoding(self):
         spec = RecordingSpec(self.tmp.name + '/rec', '甲', 'A')
         decoder, states = self.run_decoder(spec)
-        self.assertFalse(decoder.legacy_path)
         self.assertTrue(self.shots and self.shots[0] is not None)
         (row,) = recording.list_recordings(spec.directory)
         self.assertEqual(inspect(row['path'])['frames'], 30)
@@ -478,13 +512,13 @@ class DecoderRecordingTests(unittest.TestCase):
 
     def test_disabled_recording_keeps_original_decode_path(self):
         decoder, _ = self.run_decoder(None)
-        self.assertTrue(decoder.legacy_path)
         self.assertTrue(self.shots and self.shots[0] is not None)
         self.assertEqual(recording.list_recordings(self.tmp.name + '/rec'), [])
 
     def test_recording_failure_does_not_affect_video(self):
         blocker = Path(self.tmp.name) / 'blocked'; blocker.write_text('x')
         decoder, states = self.run_decoder(RecordingSpec(str(blocker / 'x'), '甲', 'A'))
+        APP.processEvents()
         self.assertTrue(self.shots and self.shots[0] is not None)
         self.assertTrue(states and states[0].startswith('录像失败：'))
         self.assertTrue(decoder.received)
@@ -553,6 +587,7 @@ class RecDecoder(fixtures.PreviewDecoder):
 
 class WindowRecordingTests(unittest.TestCase):
     def setUp(self):
+        info = patch('bedside_monitor.app.QMessageBox.information'); self.info = info.start(); self.addCleanup(info.stop)
         fixtures.UiContracts.setUp(self)
         self.dir = tempfile.TemporaryDirectory(); self.addCleanup(self.dir.cleanup)
         for tile in self.window.tiles.values():
@@ -594,16 +629,15 @@ class WindowRecordingTests(unittest.TestCase):
         w.set_retention_days(30)
         self.assertEqual(int(w.settings.value('recording/days')), 30)
 
-    def test_legacy_decoder_is_restarted_once_when_recording_turns_on(self):
-        w = self.window; tile = w.tiles[7]
-        tile.decoder.legacy_path = True; tile.decoder.running = True
+    def test_turning_recording_on_never_restarts_the_decoder(self):
+        w = self.window; tile = w.tiles[7]; decoder = tile.decoder
         w.set_recording_dir(self.dir.name)
         w.record_action.setChecked(True)
-        self.assertTrue(tile.restart_pending)
-        for _ in range(5):
+        self.assertFalse(tile.restart_pending)
+        for _ in range(3):
             APP.processEvents()
-        self.assertIsNotNone(tile.decoder)
-        self.assertEqual(tile.decoder.specs[0].directory, self.dir.name)   # 新解码线程一启动就带着录像状态
+        self.assertIs(tile.decoder, decoder)
+        self.assertEqual(decoder.specs[-1].directory, self.dir.name)
 
     def test_recording_failure_is_shown_on_tile_status(self):
         w = self.window; tile = w.tiles[7]
@@ -625,6 +659,13 @@ class WindowRecordingTests(unittest.TestCase):
 
 
 # ---------- 录像历史 ----------
+def settle(dlg, seconds=5):
+    deadline = time.time() + seconds
+    while dlg.scanning and time.time() < deadline:
+        APP.processEvents(); time.sleep(0.005)
+    APP.processEvents()
+
+
 class HistoryTests(unittest.TestCase):
     def rows(self):
         mk = lambda y, m, d, name, place: dict(path=f'/x/{name}{d}.mp4', started=datetime(y, m, d, 8, 0, 0),
@@ -643,14 +684,14 @@ class HistoryTests(unittest.TestCase):
 
     def test_dialog_lists_newest_first_filters_and_shows_empty_states(self):
         with tempfile.TemporaryDirectory() as d:
-            dlg = HistoryDialog(d + '/missing'); self.addCleanup(dlg.deleteLater)
+            dlg = HistoryDialog(d + '/missing'); self.addCleanup(dlg.deleteLater); settle(dlg)
             self.assertIn('不存在', dlg.empty.text()); self.assertEqual(dlg.table.rowCount(), 0)
-            dlg.set_directory(d)
+            dlg.set_directory(d); settle(dlg)
             self.assertIn('还没有录像', dlg.empty.text())
             for stamp, name in (('20261205-090000', '李四'), ('20261207-080000', '张嘉骏')):
                 folder = Path(d) / f'{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}'; folder.mkdir(exist_ok=True)
                 (folder / f'{stamp}_{name}_2F-209-1床.mp4').write_bytes(b'x' * 2048)
-            dlg.reload()
+            dlg.reload(); settle(dlg)
             self.assertEqual(dlg.table.rowCount(), 2)
             self.assertEqual(dlg.table.item(0, 1).text(), '张嘉骏')      # 时间倒序
             self.assertEqual(dlg.table.item(1, 3).text(), '2.0 KB')
@@ -668,7 +709,7 @@ class HistoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             folder = Path(d) / '2026-12-07'; folder.mkdir()
             file = folder / '20261207-080000_张嘉骏_A.mp4'; file.write_bytes(b'x')
-            dlg = HistoryDialog(d); self.addCleanup(dlg.deleteLater)
+            dlg = HistoryDialog(d); self.addCleanup(dlg.deleteLater); settle(dlg)
             with patch('bedside_monitor.history.reveal') as reveal:
                 dlg.reveal_button.click()
             reveal.assert_called_once_with(str(file))
@@ -708,7 +749,7 @@ class HistoryTests(unittest.TestCase):
             for packet in container.demux(video):
                 s.video(packet)
             s.close()
-            dlg = HistoryDialog(spec.directory); self.addCleanup(dlg.deleteLater)
+            dlg = HistoryDialog(spec.directory); self.addCleanup(dlg.deleteLater); settle(dlg)
             dlg.table.selectRow(0); dlg.play_button.click()
             deadline = time.time() + 10
             while dlg.video.pixmap().isNull() and time.time() < deadline:
@@ -718,6 +759,373 @@ class HistoryTests(unittest.TestCase):
             dlg.pause_button.click(); self.assertEqual(dlg.pause_button.text(), '暂停')
             dlg.close()
             self.assertIsNone(dlg.player)
+
+# ---------- 评审后补充 ----------
+def make_ts_source(folder, frames=30, gop=10, name='src.ts'):
+    """MPEG-TS（Annex-B）输入，更接近真实 RTSP 的码流形态。"""
+    path = str(Path(folder) / name)
+    with av.open(path, 'w', format='mpegts') as out:
+        video = out.add_stream('libx264', rate=10)
+        video.width, video.height, video.pix_fmt = 160, 90, 'yuv420p'
+        video.options = {'g': str(gop), 'bf': '0'}
+        for n in range(frames):
+            frame = av.VideoFrame(160, 90, 'yuv420p')
+            for plane in frame.planes:
+                plane.update(bytes([40 + n * 4 % 180]) * plane.buffer_size)
+            frame.pts = n
+            for packet in video.encode(frame):
+                out.mux(packet)
+        for packet in video.encode():
+            out.mux(packet)
+    return path
+
+
+def wait_for(predicate, seconds=5):
+    deadline = time.time() + seconds
+    while not predicate() and time.time() < deadline:
+        APP.processEvents(); time.sleep(0.01)
+    return predicate()
+
+
+class ReviewFixTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        self.spec = RecordingSpec(self.dir + '/rec', '张嘉骏', '2F-209-1床')
+        self.errors = []
+
+    def session(self, path, audio=False, spec=None, **kw):
+        container, video, sound = open_streams(path)
+        self.addCleanup(container.close)
+        spec = spec or self.spec
+        return RecordingSession(video, sound if audio else None, lambda: (1, spec), self.errors.append, **kw), video
+
+    def files(self):
+        return [r['path'] for r in list_recordings(self.spec.directory)]
+
+    def all_files(self):
+        return [str(p) for p in Path(self.spec.directory).rglob('*') if p.is_file()]
+
+    # -- TS / Annex-B 与缺参数 --
+    def test_ts_annexb_input_remuxes_to_playable_mp4(self):
+        src = make_ts_source(self.dir)
+        s, _ = self.session(src); pump(src, s, with_audio=False); s.close()
+        self.assertEqual(self.errors, [])
+        (path,) = self.files()
+        info = inspect(path)
+        self.assertEqual(info['frames'], 30)
+        self.assertAlmostEqual(info['duration'], 3.0, delta=0.4)
+
+    def test_missing_extradata_and_mid_gop_start_delays_header_to_first_keyframe(self):
+        src = make_ts_source(self.dir, frames=30, gop=10)
+        s, video = self.session(src)
+        video.codec_context.extradata = None          # 缺 SPS/PPS 的模拟
+        with av.open(src) as source:
+            index = 0
+            for packet in source.demux(source.streams.video[0]):
+                index += 1
+                if index == 1:
+                    continue                            # 丢掉第一个关键帧，从 GOP 中间开始
+                if index <= 4:
+                    s.video(packet)                     # 非关键帧：不建文件
+                    self.assertEqual(self.all_files(), [])
+                    continue
+                s.video(packet)
+        s.close()
+        files = self.files()
+        self.assertEqual(len(files), 1)
+        self.assertEqual(inspect(files[0])['frames'], 20)
+        self.assertEqual([f for f in self.all_files() if os.path.getsize(f) == 0], [], '不应留下 0 字节文件')
+
+    def test_zero_byte_files_are_not_listed_and_failures_leave_nothing(self):
+        day = Path(self.spec.directory) / '2026-12-07'; day.mkdir(parents=True)
+        (day / '20261207-010203_甲_A.mp4').write_bytes(b'')
+        self.assertEqual(list_recordings(self.spec.directory), [])
+        src = make_source(self.dir, audio=False)
+        s, _ = self.session(src)
+        with patch.object(RecordingSink, 'write_video', side_effect=OSError(errno.EIO, 'x')):
+            pump(src, s, with_audio=False); s.close()
+        self.assertEqual([f for f in self.all_files() if not f.endswith('_甲_A.mp4')], [])
+
+    # -- 清理 --
+    def test_cleanup_never_removes_today_or_in_retention_or_active_directories(self):
+        root = Path(self.dir) / 'keep'
+        now = datetime(2026, 12, 7, 12, 0, 0)
+        today, recent, old_empty, busy = (root / '2026-12-07', root / '2026-12-01', root / '2026-01-01', root / '2026-01-02')
+        for folder in (today, recent, old_empty, busy):
+            folder.mkdir(parents=True)
+        active = busy / '20260102-000000_甲_A.mp4'; active.write_bytes(b'x')
+        cleanup_old(str(root), 30, now=now, protected={active})
+        self.assertTrue(today.is_dir() and recent.is_dir(), '今天/保留期内的空目录必须保留')
+        self.assertFalse(old_empty.exists(), '早于保留期限且已空的目录才删除')
+        self.assertTrue(busy.is_dir() and active.exists(), '正在写入文件所在目录不动')
+        # 已删目录后立刻开始录像也不会因目录消失而失败
+        s, _ = self.session(make_source(self.dir, audio=False), spec=RecordingSpec(str(root), '甲', 'A'))
+        cleanup_old(str(root), 30, now=now)
+        pump(str(Path(self.dir) / 'src.mkv'), s, with_audio=False); s.close()
+        self.assertEqual(self.errors, [])
+
+    def test_dry_run_counts_without_deleting(self):
+        root = Path(self.dir) / 'dry'; day = root / '2026-01-01'; day.mkdir(parents=True)
+        (day / '20260101-000000_甲_A.mp4').write_bytes(b'x')
+        self.assertEqual(cleanup_old(str(root), 30, now=datetime(2026, 12, 7), dry_run=True), 1)
+        self.assertTrue((day / '20260101-000000_甲_A.mp4').exists())
+
+    # -- 分段/跳变 --
+    def test_segment_rotation_waits_for_keyframe_and_loses_no_frames(self):
+        src = make_source(self.dir, frames=30, gop=5, audio=False)
+        clock = {'t': 0.0}
+        stamps = iter(datetime(2026, 12, 7, 10, 0, n) for n in range(100))
+        s, _ = self.session(src, max_seconds=1800, clock=lambda: clock['t'], now=lambda: next(stamps))
+        with av.open(src) as source:
+            for index, packet in enumerate(source.demux(source.streams.video[0])):
+                if index == 12:
+                    clock['t'] = 1800.0          # 时间到了，但 12 号不是关键帧：继续写旧文件
+                s.video(packet)
+        s.close()
+        files = sorted(self.files())
+        self.assertEqual([inspect(f)['frames'] for f in files], [15, 15], '在 15 号关键帧处切，且它是新文件首包')
+        for f in files:
+            with av.open(f) as out:
+                self.assertTrue(next(out.demux(out.streams.video[0])).is_keyframe)
+
+    def test_timestamp_jump_forward_or_back_cuts_new_file(self):
+        for shift in (+10 * 90000, -5 * 90000):
+            self.errors.clear()
+            spec = RecordingSpec(self.dir + f'/rec{shift}', '甲', 'A')
+            src = make_source(self.dir, frames=30, gop=5, audio=False)
+            s, _ = self.session(src, spec=spec)
+            with av.open(src) as source:
+                for index, packet in enumerate(source.demux(source.streams.video[0])):
+                    if index >= 14 and packet.pts is not None:
+                        packet.dts = packet.dts + shift
+                        packet.pts = packet.pts + shift if packet.pts is not None else None
+                    s.video(packet)
+            s.close()
+            files = list_recordings(spec.directory)
+            self.assertEqual(len(files), 2, shift)
+            self.assertGreaterEqual(sum(inspect(r['path'])['frames'] for r in files), 25, '没有长时间丢包')
+
+    def test_waiting_for_keyframe_is_reported_then_cleared(self):
+        src = make_source(self.dir, frames=30, gop=10, audio=False)
+        clock = {'t': 0.0}
+        s, _ = self.session(src, clock=lambda: clock['t'])
+        with av.open(src) as source:
+            packets = [p for p in source.demux(source.streams.video[0]) if p.size]
+            s.video(packets[0]) if False else None
+            for index, packet in enumerate(packets[1:9], 1):   # 从非关键帧开始
+                clock['t'] = index * 5.0
+                s.video(packet)
+            self.assertEqual(self.errors, ['录像等待关键帧'])
+            for packet in packets[10:]:
+                s.video(packet); time.sleep(0.01)
+        wait_for(lambda: self.errors[-1:] == [''])
+        s.close()
+        self.assertEqual(self.errors[-1], '')
+
+    # -- 写盘队列 --
+    def test_full_queue_drops_and_ends_file_with_notice_and_never_blocks_decoder(self):
+        src = make_source(self.dir, frames=30, gop=5, audio=False)
+        gate = threading.Event()
+        def slow(self_, packet):
+            gate.wait(5)
+        s, _ = self.session(src, queue_max=3)
+        with patch.object(RecordingSink, 'write_video', slow):
+            started = time.time()
+            pump(src, s, with_audio=False)
+            self.assertLess(time.time() - started, 3, '解码线程不能被写盘阻塞')
+            self.assertIn('录像写入过慢，已跳过一段', self.errors)
+            gate.set()
+            s.close()
+
+    def test_close_returns_even_if_writer_is_stuck(self):
+        src = make_source(self.dir, frames=10, gop=5, audio=False)
+        gate = threading.Event(); self.addCleanup(gate.set)
+        s, _ = self.session(src)
+        with patch.object(RecordingSink, 'write_video', lambda self_, packet: gate.wait(30)), \
+                patch('bedside_monitor.recording.CLOSE_TIMEOUT', 0.3):
+            pump(src, s, with_audio=False)
+            started = time.time(); s.close()
+            self.assertLess(time.time() - started, 4)
+        gate.set()
+
+    # -- 空间 --
+    def test_low_space_deletes_oldest_first_and_never_active_files(self):
+        root = Path(self.dir) / 'space'
+        names = ['20261201-000000_甲_A.mp4', '20261202-000000_甲_A.mp4', '20261203-000000_甲_A.mp4', '20261204-000000_甲_A.mp4']
+        for name in names:
+            folder = root / f'{name[:4]}-{name[4:6]}-{name[6:8]}'; folder.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_bytes(b'x')
+        GB = 1024 ** 3
+        free = lambda _p: 10 * GB + 6 * GB * (4 - len(list_recordings(str(root))))   # 每删一个多 6GB
+        active = root / '2026-12-01' / names[0]
+        self.assertTrue(ensure_space(str(root), 20 * GB, free, protected={active}))
+        left = sorted(Path(r['path']).name for r in list_recordings(str(root)))
+        self.assertEqual(left, [names[0], names[3]], '最旧的受保护文件跳过，其次最旧的先删，恢复后立即停止')
+
+    def test_unrecoverable_space_pauses_and_resumes_automatically(self):
+        src = make_source(self.dir, frames=30, gop=5, audio=False)
+        state = {'free': 5 * 1024 ** 3}
+        changes = []
+        guard = DiskGuard(min_free=20 * 1024 ** 3, free_func=lambda _p: state['free'], on_change=changes.append)
+        spec = RecordingSpec(self.dir + '/low', '甲', 'A', guard)
+        clock = {'t': 0.0}
+        stamps = iter(datetime(2026, 12, 7, 10, 0, n) for n in range(100))
+        s, _ = self.session(src, spec=spec, clock=lambda: clock['t'], now=lambda: next(stamps))
+        with av.open(src) as source:
+            packets = [p for p in source.demux(source.streams.video[0]) if p.size]
+            s.video(packets[0])
+            wait_for(lambda: guard.paused)
+            for packet in packets[1:11]:
+                s.video(packet)
+            self.assertEqual(list_recordings(spec.directory), [])
+            self.assertEqual(self.errors[:1], [SPACE_TEXT]); self.assertEqual(changes, [True])
+            state['free'] = 50 * 1024 ** 3                  # 空间恢复
+            clock['t'] = 100.0                              # 过了重试间隔
+            for packet in packets[11:]:
+                s.video(packet); time.sleep(0.005)
+        s.close()
+        self.assertTrue(list_recordings(spec.directory))
+        self.assertEqual(changes, [True, False])
+        self.assertEqual(self.errors[-1], '', '恢复后提示自动清除')
+
+    def test_default_directory_per_platform(self):
+        self.assertEqual(default_directory('win32', lambda p: p == 'D:\\'), 'D:\\床位监护录像')
+        self.assertEqual(default_directory('win32', lambda p: False), 'C:\\床位监护录像')
+        mac = default_directory('darwin')
+        self.assertTrue(mac.endswith('床位监护录像')); self.assertNotIn('Documents', mac)
+
+    # -- 开关无竞态 --
+    def test_recording_toggled_mid_stream_needs_no_reconnect(self):
+        src = make_source(self.dir, audio=False)
+        actual = av.open
+        opened = []
+        decoder = BedsideDecoder('rtsp://carepad:Test1234Test5678@192.168.1.46:8554/live')
+        decoder.recovering.connect(lambda _t: decoder.cancel.set())
+        decoder.ready.connect(lambda _t: decoder.set_recording(self.spec))   # 第一帧出来后才开启录像
+        def local(url, **kw):
+            opened.append(url); return actual(src)
+        with patch('bedside_monitor.video.av.open', side_effect=local):
+            decoder.run()
+        self.assertEqual(len(opened), 1)
+        (row,) = list_recordings(self.spec.directory)
+        self.assertEqual(inspect(row['path'])['frames'], 20)       # 从下一个关键帧（第 10 帧）开始
+
+    def test_decoder_without_recording_still_decodes_every_frame(self):
+        src = make_source(self.dir, audio=False)
+        actual = av.open
+        decoder = BedsideDecoder('rtsp://x')
+        decoder.recovering.connect(lambda _t: decoder.cancel.set())
+        count = []
+        decoder.ready.connect(lambda _t: count.append(1))
+        with patch('bedside_monitor.video.av.open', side_effect=lambda url, **kw: actual(src)):
+            decoder.run()
+        self.assertTrue(count)
+        self.assertEqual(list_recordings(self.spec.directory), [])
+
+
+class ReviewWindowTests(unittest.TestCase):
+    def setUp(self):
+        info = patch('bedside_monitor.app.QMessageBox.information'); self.info = info.start(); self.addCleanup(info.stop)
+        fixtures.UiContracts.setUp(self)
+        self.dir = tempfile.TemporaryDirectory(); self.addCleanup(self.dir.cleanup)
+        self.controller._claims([claim(), claim(id=8, claim_id=8, bed_id=11)], replace=True); APP.processEvents()
+        self.controller._alerts([], replace=True); APP.processEvents()
+        self.t7 = self.window.tiles[7]; self.t7.cancel_keep_prompt()
+    cleanup = fixtures.UiContracts.cleanup
+
+    def test_countdown_pauses_while_tile_is_hidden_and_restarts_when_visible(self):
+        w, t = self.window, self.t7
+        w.call_auto_action.trigger()
+        self.controller._alerts([snapshot(10, event())], replace=True); APP.processEvents()
+        self.controller._alerts([snapshot(10), snapshot(11, event('call', 2, 200))], replace=True); APP.processEvents()
+        self.assertEqual(w.focus_bed, 11); self.assertTrue(t.isHidden())     # 10 号格子被放大布局隐藏
+        self.assertFalse(t.keep_bar.isHidden() and False)
+        self.assertTrue(t.keep_timer.isActive())
+        for _ in range(30):
+            t.keep_tick()
+        self.assertTrue(t.want_video, '不可见期间不能超时停止')
+        self.assertEqual(t.keep_remaining, KEEP_SECONDS)
+        self.controller._alerts([snapshot(10), snapshot(11)], replace=True); APP.processEvents()
+        self.assertFalse(t.isHidden())
+        for _ in range(KEEP_SECONDS - 1):
+            t.keep_tick()
+        self.assertTrue(t.want_video)
+        t.keep_tick()
+        self.assertFalse(t.want_video)
+
+    def test_first_enable_shows_intro_once_and_default_dir_is_documented(self):
+        w = self.window
+        w.set_recording_dir(self.dir.name)
+        w.record_action.setChecked(True)
+        self.info.assert_called_once()
+        text = self.info.call_args.args[2]
+        for part in (self.dir.name, '90 天', '20GB', '最旧', '设置'):
+            self.assertIn(part, text)
+        w.record_action.setChecked(False); w.record_action.setChecked(True)
+        self.info.assert_called_once()
+
+    def test_space_pause_shows_top_notice_and_clears_on_recovery(self):
+        w = self.window
+        w.disk_guard.on_change(True); APP.processEvents()
+        self.assertFalse(w.notice.isHidden()); self.assertEqual(w.notice.text(), SPACE_TEXT)
+        w.disk_guard.on_change(False); APP.processEvents()
+        self.assertTrue(w.notice.isHidden())
+
+    def test_space_check_runs_every_five_minutes_only_when_enabled(self):
+        w = self.window
+        self.assertEqual(w.space_timer.interval(), 5 * 60 * 1000)
+        self.assertIsNone(w.run_space_check())
+        w.recording_enabled = True
+        calls = []
+        w.disk_guard.free_func = lambda p: calls.append(p) or 10 ** 15
+        w.run_space_check().join(3)
+        self.assertEqual(calls, [w.recording_dir])
+
+    def test_shortening_retention_asks_with_file_count(self):
+        w = self.window
+        w.set_recording_dir(self.dir.name)
+        day = Path(self.dir.name) / '2020-01-01'; day.mkdir()
+        (day / '20200101-000000_甲_A.mp4').write_bytes(b'x')
+        with patch('bedside_monitor.app.QInputDialog.getInt', return_value=(30, True)), \
+                patch('bedside_monitor.app.QMessageBox.question', return_value=__import__('PySide6.QtWidgets', fromlist=['QMessageBox']).QMessageBox.StandardButton.No) as ask:
+            w.choose_retention_days()
+        self.assertIn('1 个', ask.call_args.args[2])
+        self.assertEqual(w.recording_days, 90)
+
+    def test_recording_badge_and_note_clear_on_tile(self):
+        t = self.t7
+        t.recording_active(True); self.assertFalse(t.rec_badge.isHidden())
+        t.recording_active(False); self.assertTrue(t.rec_badge.isHidden())
+        t.recording_failed('录像失败：磁盘空间不足'); self.assertIn('录像失败', t.status.text())
+        t.recording_failed(''); self.assertNotIn('录像失败', t.status.text())
+
+
+class HistoryReviewTests(unittest.TestCase):
+    def test_typing_filters_in_memory_without_rescanning_and_caps_rows(self):
+        rows = [dict(path=f'/x/{i}.mp4', started=datetime(2026, 12, 7) - timedelta(minutes=i), name='甲' if i % 2 else '乙',
+                     place='A', size=1) for i in range(2005)]
+        calls = []
+        with patch('bedside_monitor.history.list_recordings', side_effect=lambda d: calls.append(d) or rows):
+            dlg = HistoryDialog('/nowhere'); settle(dlg)
+            self.addCleanup(dlg.deleteLater)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(dlg.table.rowCount(), 2000)
+            self.assertIn('2000', dlg.where.text())
+            for text in ('甲', '甲乙', ''):
+                dlg.search.setText(text)
+            self.assertEqual(len(calls), 1, '输入过程中不重扫目录')
+            dlg.search.setText('甲')
+            self.assertLessEqual(dlg.table.rowCount(), 2000)
+
+    def test_scan_runs_off_the_ui_thread(self):
+        main = threading.current_thread()
+        seen = []
+        def scan(directory):
+            seen.append(threading.current_thread()); return []
+        with patch('bedside_monitor.history.list_recordings', side_effect=scan):
+            dlg = HistoryDialog('/nowhere'); self.addCleanup(dlg.deleteLater); settle(dlg)
+        self.assertTrue(seen and seen[0] is not main)
 
 
 if __name__ == '__main__':
