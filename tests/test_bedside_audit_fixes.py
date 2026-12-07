@@ -61,9 +61,9 @@ class AuditControllerTests(ControllerFixture):
         self.now = 10; self.c.tick()
         self.assertIsNotNone(self.tag('heartbeat'), 'HTTP must renew before the 30-second lease even while WS looks online')
     def test_unexpected_release_persists_until_bed_is_explicitly_reclaimed(self):
-        self.login(); notices = []; self.c.notice.connect(notices.append)
+        self.login(); losses = []; self.c.lost_claims_changed.connect(losses.append)
         self.c._claims([claim(status=0, grant_state='released')])
-        self.assertTrue(notices, 'lost monitoring must be visible')
+        self.assertTrue(losses and losses[-1], 'lost monitoring must be visible in the (closable) red bar')
         self.assertNotIn(7, self.c.claims)
         self.c.tick(); self.c._claims([])
         self.assertIn(7, self.c.lost_claims)

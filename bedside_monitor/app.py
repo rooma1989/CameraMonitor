@@ -1145,6 +1145,7 @@ class BedsideWindow(QMainWindow):
             tile.setVisible(tile in visible)
         count = len(visible)
         choice = self.columns.currentText() or '自动'
+        focused = self.focus_bed is not None
         self.settings.setValue('columns', choice)
         if choice == '自动':
             width, height = self.scroll.viewport().width(), self.scroll.viewport().height()
@@ -1158,8 +1159,7 @@ class BedsideWindow(QMainWindow):
             columns = max(range(1, min(4, count) + 1), key=usable_area) if count else 1
         else:
             # 手动列数不受画面数限制：画面少于列数时靠左上排列，剩余格子留空。
-            columns = int(choice)
-        focused = self.focus_bed is not None
+            columns = 1 if focused else int(choice)   # 报警放大时只有一个画面，必须一列铺满
         # 自动模式不高亮任何数字；手动模式只反映护工自己的选择。
         for n, button in self.column_buttons.items():
             button.setChecked(choice != '自动' and n == int(choice))

@@ -44,6 +44,9 @@ def main():
         frames, notices = [], []
         controller.notice.connect(notices.append)
         try:
+            # 登录后默认按记忆/首次全部认领；预置“空记忆”让脚本仍只认领 beds[0]。
+            controller.session_changed.connect(
+                lambda profile: profile is not None and settings.setValue(controller._intent_key(), '[]'))
             controller.login(code)
             if not until(lambda: controller.logged_in and controller.beds and controller.channel and controller.channel.online, 8):
                 raise RuntimeError('isolated backend login/beds/WS did not become ready')

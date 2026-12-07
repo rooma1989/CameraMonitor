@@ -99,26 +99,100 @@ class MemoryWriteTests(MemoryFixture):
         # 后台释放（非心跳超时）和被他人占用：记忆不变
         self.c._claims([claim(status='released', state='released', release_reason='admin_force')])
         self.assertEqual(self.memory(), {10, 11})
-        # 主动释放单张成功才移出
+        # 主动释放单张：请求一发出就移出记忆
         self.c.release(8)
-        self.assertEqual(self.memory(), {10, 11})
+        self.assertEqual(self.memory(), {10})
         self.finish('release:8')
         self.assertEqual(self.memory(), {10})
 
-    def test_failed_release_keeps_memory_and_exit_never_touches_it(self):
+    def test_exit_never_touches_memory(self):
+        self.settings.setValue('beds/1', json.dumps([10]))
+        self.sign_in(claims=[claim()], beds=[bed(10)])
+        self.c.shutdown()
+        self.assertEqual(self.memory(), {10})
+
+    def test_release_memory_removed_even_if_heartbeat_dropped_claim_first(self):
+        self.settings.setValue('beds/1', json.dumps([10]))
+        self.sign_in(claims=[claim()], beds=[bed(10)])
+        self.c.release(7)
+        self.c.claims.pop(7)   # 心跳先把认领移走
+        self.settings.setValue('beds/1', json.dumps([10]))   # 模拟记忆仍在
+        self.finish('release:7')
+        self.assertEqual(self.memory(), set())
+
+    def test_failed_user_release_is_never_auto_reclaimed(self):
         self.settings.setValue('beds/1', json.dumps([10]))
         self.sign_in(claims=[claim()], beds=[bed(10)])
         self.c.release(7)
         self.worker.failure.emit(self.tag('release:7'), ApiError())
-        self.assertEqual(self.memory(), {10})
-        self.c.shutdown()
-        self.assertEqual(self.memory(), {10})
+        self.assertEqual(self.memory(), set())
+        self.c._claims([claim(status='released', state='expired', release_reason='heartbeat_timeout')])
+        self.c.tick()
+        self.assertEqual(kinds(self.c, 'claim:'), [])
 
-    def test_release_all_clears_memory_only_on_success(self):
+    def test_cancel_all_releases_inflight_claims_without_remembering(self):
+        self.settings.setValue('beds/1', '[]')
+        self.sign_in(beds=[bed(11), bed(12)])
+        self.assertTrue(self.c.claim(bed(11), origin='user'))
+        self.c.release_all()
+        self.assertEqual(self.memory(), set())
+        self.finish('claim:11', claim(id=8, claim_id=8, bed_id=11))
+        self.assertNotIn(8, self.c.claims)
+        self.assertEqual(self.memory(), set())
+        self.assertEqual(kinds(self.c, 'release:'), ['release:8'])
+
+    def test_cancel_all_clears_reclaim_queue_and_pending_restore(self):
+        self.settings.setValue('beds/1', json.dumps([10]))
+        self.sign_in(claims=[claim()], beds=[bed(10)])
+        self.c._claims([claim(status='released', state='expired', release_reason='heartbeat_timeout')])
+        self.assertTrue(self.c.reclaim)
+        self.c.release_all()
+        self.assertFalse(self.c.reclaim)
+        self.c.tick()
+        self.assertEqual(kinds(self.c, 'claim:'), [])
+        self.c.login('code'); self.c.release_all()
+        self.assertFalse(self.c.restore_pending)
+
+    def test_internal_relogin_after_invalid_token_does_not_restore(self):
+        self.settings.setValue('beds/1', json.dumps([10]))
+        self.sign_in(claims=[claim()], beds=[bed(10)])
+        self.c._denied('INVALID_TOKEN')
+        self.assertFalse(self.c.restore_pending)
+        self.complete('login', {'token': 'two', 'profile': {'id': 1}, 'claims': []})
+        self.complete('beds', {'beds': [bed(10)]})
+        self.assertEqual(kinds(self.c, 'claim:'), [], 'admin-released beds are not grabbed back after silent relogin')
+        self.c.login('code')
+        self.assertTrue(self.c.restore_pending, 'a user login still restores')
+
+    def test_first_use_remembers_claims_already_held_in_login_reply(self):
+        self.sign_in(claims=[claim()], beds=[bed(10), bed(11)])
+        self.assertEqual(self.memory(), {10})
+        self.finish('claim:11', claim(id=8, claim_id=8, bed_id=11))
+        self.assertEqual(self.memory(), {10, 11})
+
+    def test_lost_claim_only_uses_closable_red_bar_not_notice(self):
+        self.sign_in(claims=[claim()], beds=[bed(10)])
+        notices = []; self.c.notice.connect(notices.append)
+        self.c._claims([claim(status='released', state='released', release_reason='admin_force')])
+        self.assertIn(7, self.c.lost_claims)
+        self.assertFalse([n for n in notices if '释放' in n])
+
+    def test_pending_changed_only_for_claim_and_release_requests(self):
+        self.sign_in(claims=[claim()], beds=[bed(10)])
+        seen = []; self.c.pending_changed.connect(lambda: seen.append(1))
+        self.c.last_alerts = -1000; self.c.tick()
+        for kind in ('alerts', 'heartbeat', 'beds'):
+            if self.tag(kind):
+                self.finish(kind, {})
+        self.assertEqual(seen, [])
+        self.c.release(7)
+        self.assertTrue(seen)
+
+    def test_release_all_clears_memory(self):
         self.settings.setValue('beds/1', json.dumps([10, 11]))
         self.sign_in(claims=[claim()], beds=[bed(10), bed(11, 'other')])
         self.c.release_all()
-        self.assertEqual(self.memory(), {10, 11})
+        self.assertEqual(self.memory(), set())
         self.finish('release-all')
         self.assertEqual(self.memory(), set())
 
@@ -350,6 +424,17 @@ class ColumnTests(UiFixture):
         action.trigger(); self.settle()
         self.assertTrue(action.isChecked())
         self.assertEqual(self.window.columns.currentText(), '自动')
+
+    def test_manual_columns_with_alarm_focus_still_fill_one_column(self):
+        self.c._claims([claim(id=8, claim_id=8, bed_id=11)])
+        self.window.column_buttons[3].click(); self.settle()
+        before = self.window.tiles[7].width()
+        self.window.focus_bed = 10; self.window.relayout(); self.settle()
+        self.assertGreater(self.window.tiles[7].width(), before * 2.5)
+        self.assertGreater(self.window.tiles[7].height(), self.window.tiles[7].width() * 0.4)
+        self.assertTrue(self.window.column_buttons[3].isChecked(), 'the user choice is kept for after the alarm')
+        self.window.focus_bed = None; self.window.relayout(); self.settle()
+        self.assertAlmostEqual(self.window.tiles[7].width(), before, delta=3)
 
     def test_alarm_focus_disables_buttons_with_reason(self):
         self.window.call_auto_action.trigger()
