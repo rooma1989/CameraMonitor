@@ -22,6 +22,25 @@ def resident_summary(bed):
                 avatar_url=str(data.get('avatar_url') or ''))
 
 
+def identity_line(bed):
+    """左侧床位卡片用：姓名 · 性别 · 年龄 合并成一行，缺哪项省略哪项。"""
+    data = bed.get('resident')
+    data = data if isinstance(data, dict) else {}
+    name = str(data.get('name') or resident(bed) or '').strip()
+    gender = str(data.get('gender_text') or '').strip()
+    age = data.get('age')
+    age = f'{age}岁' if isinstance(age, int) and not isinstance(age, bool) and 0 < age <= 130 else ''
+    return ' · '.join(v for v in (name, gender, age) if v) or '未填写'
+
+
+def occupied_text(bed):
+    """床位被其他工作站占用时的卡片提示；不含占用方授权码名、电脑名或设备编号。"""
+    data = bed.get('resident')
+    data = data if isinstance(data, dict) else {}
+    name = str(data.get('name') or resident(bed) or '').strip()
+    return f'{name}老人床头屏被他人调取' if name else '床头屏被他人调取'
+
+
 def safe_avatar_url(url):
     try:
         p = urlsplit(url)
@@ -238,14 +257,16 @@ class BedListDelegate(QStyledItemDelegate):
             font = QFont(option.font); font.setPixelSize(11); painter.setFont(font)
             painter.drawText(photo, Qt.AlignmentFlag.AlignCenter, '未填写')
         painter.restore()
-        lines = [((index.data(Qt.ItemDataRole.DisplayRole) or '').split('\n')[0], 14, True),
-                 (summary['name'], 13, False),
-                 (summary['demographics'], 12, False),
-                 (summary['care'] + ' · ' + str(index.data(int(Qt.ItemDataRole.UserRole)+1) or ''), 12, False)]
+        lines = [((index.data(Qt.ItemDataRole.DisplayRole) or '').split('\n')[0], 14, True, None),
+                 (identity_line(bed), 13, False, None),
+                 (summary['care'] + ' · ' + str(index.data(int(Qt.ItemDataRole.UserRole)+1) or ''), 12, False, None)]
+        occupied = index.data(int(Qt.ItemDataRole.UserRole) + 4)
+        if occupied:
+            lines.append((str(occupied), 12, True, c['warn']))
         y = rect.top() + 12
-        for text, pixels, bold in lines:
+        for text, pixels, bold, tint in lines:
             font = QFont(option.font); font.setPixelSize(pixels); font.setBold(bold); painter.setFont(font)
-            painter.setPen(QColor(c['ink'] if bold else c['ink-muted']))
+            painter.setPen(QColor(tint or (c['ink'] if bold else c['ink-muted'])))
             painter.drawText(QRect(left, y, width, 20), Qt.AlignmentFlag.AlignVCenter,
                              painter.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, width))
             y += 20

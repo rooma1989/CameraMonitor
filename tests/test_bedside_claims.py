@@ -51,12 +51,14 @@ class RestoreTests(MemoryFixture):
         notices = []; self.c.notice.connect(notices.append)
         self.sign_in(beds=[bed(10), bed(11, 'other'), bed(12)])
         self.assertEqual(kinds(self.c, 'claim:'), ['claim:10', 'claim:12'])
-        self.assertTrue(any('三楼工作站' in n and '占用' in n for n in notices))
+        self.assertFalse(any('占用' in n or '三楼工作站' in n for n in notices), '占用不再进入顶部提示')
+        self.assertEqual(self.c.occupied, {11})
         self.assertEqual(self.memory(), {10, 11, 12}, 'vanished bed 99 is dropped, an occupied bed is kept')
         self.worker.failure.emit(self.tag('claim:10'), ApiError('BED_CLAIMED', 409, {'occupant': {'profile_name': '二楼'}}))
         self.worker.failure.emit(self.tag('claim:12'), ApiError('BED_NOT_FOUND', 404))
         self.assertEqual(self.memory(), {10, 11})
-        self.assertTrue(any('二楼' in n for n in notices))
+        self.assertFalse(any('二楼' in n for n in notices))
+        self.assertIn(10, self.c.occupied)
 
     def test_empty_memory_means_claim_nothing(self):
         self.settings.setValue('beds/1', '[]')
@@ -268,7 +270,8 @@ class ReclaimTests(MemoryFixture):
         self.sign_in(claims=[claim()], beds=[bed(10)])
         self.c._claims([self.expired()]); self.c.tick()
         self.worker.failure.emit(self.tag('claim:10'), ApiError('BED_CLAIMED', 409, {'occupant': {'profile_name': '二楼'}}))
-        self.assertIn('二楼', self.c.lost_claims[7]['message'])
+        self.assertNotIn(7, self.c.lost_claims, '占用不再出现在顶部横条')
+        self.assertIn(10, self.c.occupied)
         self.now += 100; self.c.tick()
         self.assertEqual(kinds(self.c, 'claim:'), [])
         self.assertEqual(self.memory(), {10})
@@ -314,7 +317,9 @@ class WindowClaimTests(UiFixture):
         self.base.worker.failure.emit(self.base.tag('claim:11'),
                                  ApiError('BED_CLAIMED', 409, {'occupant': {'profile_name': '三楼工作站'}})); self.settle()
         self.assertEqual(self.item(11).checkState(), Qt.CheckState.Unchecked)
-        self.assertIn('三楼工作站', self.window.notice.text())
+        self.assertEqual(self.window.notice.text(), '')
+        self.assertIn('被他人调取', self.item(11).data(int(Qt.ItemDataRole.UserRole) + 4))
+        self.assertNotIn('三楼工作站', self.item(11).data(int(Qt.ItemDataRole.UserRole) + 4))
 
     def test_uncheck_releases_without_confirmation_and_rolls_back_on_failure(self):
         with patch('bedside_monitor.app.QMessageBox.question', side_effect=AssertionError('no confirm')):

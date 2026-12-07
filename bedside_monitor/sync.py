@@ -124,6 +124,7 @@ class Controller(QObject):
         self.released_ids = set()
         self.intentional_releases = set()
         self.lost_claims = {}
+        self.occupied = set()   # 被其他工作站占用的床位（仅床位编号，不保存占用方名称）
         self.claim_origin = {}   # bed_id -> user/first/restore/auto，决定成功或失败后是否改记忆
         self.reclaim = {}        # bed_id -> 心跳超时后等待自动认回的状态
         self.restore_pending = False
@@ -444,7 +445,7 @@ class Controller(QObject):
                 self._forget(bed_id)
                 missing += 1
             elif bed_claim_state(bed, mine) == 'other':
-                self._note(f"{title(bed)}被{occupant_name(bed.get('claim'))}占用，暂未认领。")
+                self.occupied.add(bed_id)   # 只在床位卡片上提示，不再占用顶部横条
             else:
                 self.claim(bed, origin='restore')
         if missing:
@@ -492,6 +493,7 @@ class Controller(QObject):
         elif kind == 'beds':
             rows = data.get('beds', [])
             self.beds = [b for b in rows if isinstance(b, dict) and b.get('bed_id')]
+            self.occupied = {int(b['bed_id']) for b in self.beds if bed_claim_state(b, set()) == 'other'}
             self.beds_changed.emit(self.beds)
             if self.restore_pending and self.beds:
                 self.restore_pending = False
@@ -566,22 +568,24 @@ class Controller(QObject):
         code = error.failure_code
         bed = next((b for b in self.beds if int(b['bed_id']) == bed_id), None)
         label = title(bed) if bed else f'床位 {bed_id}'
+        text = f'{label}：{error}'
         if code == 'BED_CLAIMED':
-            text = f'{label}被{occupant_name(error.occupant)}占用，未能认领。'
-        else:
-            text = f'{label}：{error}'
+            self.occupied.add(bed_id)   # 占用只在床位卡片上显示“被他人调取”，不进顶部横条
         if code == 'BED_NOT_FOUND':
             self._forget(bed_id)
         if origin == 'auto':
             state = self.reclaim.get(bed_id)
             if code == 'BED_CLAIMED' and state is not None:
                 self.reclaim.pop(bed_id, None)
-                self._lost_message(state, f'已被{occupant_name(error.occupant)}占用，未能自动认回，请联系对方或选择其他床位。')
+                if self.lost_claims.pop(state.get('cid'), None) is not None:
+                    self.lost_claims_changed.emit(dict(self.lost_claims))
             elif code == 'BED_NOT_FOUND':
                 if state is not None:
                     self._lost_message(state, '床位已变更或未绑定床旁屏，已取消自动认回。')
             else:
                 self._reclaim_failed(bed_id)
+        elif code == 'BED_CLAIMED':
+            pass
         elif origin in ('restore', 'first'):
             self._note(text)
         else:
@@ -728,6 +732,7 @@ class Controller(QObject):
                     if lost.get('bed_id') == merged['bed_id']:
                         self.lost_claims.pop(lost_id)
                 self.reclaim.pop(int(merged['bed_id']), None)
+                self.occupied.discard(int(merged['bed_id']))
         self.claims = fresh
         self.lost_claims_changed.emit(dict(self.lost_claims))
         self._emit_claims()
@@ -793,6 +798,7 @@ class Controller(QObject):
         self.local_ip = ''
         self.beds_changed.emit([])
         self.lost_claims.clear()
+        self.occupied.clear()
         self.lost_claims_changed.emit({})
         self._emit_claims()
         self.session_changed.emit(None)

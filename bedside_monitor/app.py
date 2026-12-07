@@ -22,7 +22,7 @@ from .video import BedsideDecoder
 from .audio import AudioOutput
 from .design import colors, stylesheet, icon
 from .widgets import AlarmCard, AlarmList
-from .residents import AvatarCache, BedListDelegate, resident_summary
+from .residents import AvatarCache, BedListDelegate, resident_summary, identity_line, occupied_text
 from .attention import AttentionPolicy, ALARM_TYPES
 
 
@@ -45,6 +45,18 @@ def title(bed):
     number = short_title(bed)
     if bed.get('room_name') or bed.get('bed_name'):
         return ' · '.join(v for v in (building, floor, number) if v)
+    return original_title(bed)
+
+
+def card_title(bed):
+    """左侧床位卡片第一行：楼层 · 房间 · 床号（不含楼栋；楼栋放在 tooltip 里）。"""
+    floor = str(bed.get('floor_name') or '')
+    match = re.fullmatch(r'(\d+)\s*(?:层|楼|[Ff])?', floor)
+    if match:
+        floor = match.group(1) + 'F'
+    parts = [floor, str(bed.get('room_name') or ''), str(bed.get('bed_name') or '')]
+    if bed.get('room_name') or bed.get('bed_name'):
+        return ' · '.join(v for v in parts if v)
     return original_title(bed)
 
 
@@ -961,12 +973,14 @@ class BedsideWindow(QMainWindow):
             busy = flight.get(int(bed['bed_id']))
             if busy:
                 status = '认领中…' if busy == 'claim' else '释放中…'
-            text = f"{name}\n{person} · {info['demographics']}\n{info['care']}\n{status}"
-            item = QListWidgetItem(text)
+            occupied = occupied_text(bed) if state == 'other' or (state == 'free' and int(bed['bed_id']) in self.controller.occupied) else ''
+            lines = [card_title(bed), identity_line(bed), info['care'], status] + ([occupied] if occupied else [])
+            item = QListWidgetItem('\n'.join(lines))
             item.setData(Qt.ItemDataRole.UserRole, bed)
             item.setData(int(Qt.ItemDataRole.UserRole) + 1, status)
             item.setData(int(Qt.ItemDataRole.UserRole) + 3, state)
-            item.setToolTip(text)
+            item.setData(int(Qt.ItemDataRole.UserRole) + 4, occupied)
+            item.setToolTip('\n'.join([name] + lines[1:]))
             if state in ('free', 'mine'):
                 # 勾选状态以控制器的认领集合和在途集合为准；在途时显示半选并禁止再点。
                 if busy:
