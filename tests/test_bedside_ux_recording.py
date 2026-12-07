@@ -14,7 +14,7 @@ from unittest.mock import patch
 import av
 from PySide6.QtCore import Qt, QObject, Signal
 from PySide6.QtWidgets import QApplication
-from bedside_monitor import recording
+from bedside_monitor import history, recording
 from bedside_monitor.api import ApiError
 from bedside_monitor.app import card_title, place_label, KEEP_SECONDS
 from bedside_monitor.history import HistoryDialog, filter_recordings, FilePlayer
@@ -725,6 +725,7 @@ class HistoryTests(unittest.TestCase):
             for packet in container.demux(video):
                 s.video(packet)
             s.close()
+            container.close()  # Windows 不能删除仍打开的文件，离开临时目录前先关闭输入
             (row,) = recording.list_recordings(spec.directory)
             player = FilePlayer(row['path'])
             frames, opened = [], []
@@ -751,6 +752,7 @@ class HistoryTests(unittest.TestCase):
             for packet in container.demux(video):
                 s.video(packet)
             s.close()
+            container.close()  # Windows 不能删除仍打开的文件，离开临时目录前先关闭输入
             dlg = HistoryDialog(spec.directory); self.addCleanup(dlg.deleteLater); settle(dlg)
             dlg.table.selectRow(0); dlg.play_button.click()
             deadline = time.time() + 10
@@ -761,6 +763,7 @@ class HistoryTests(unittest.TestCase):
             dlg.pause_button.click(); self.assertEqual(dlg.pause_button.text(), '暂停')
             dlg.close()
             self.assertIsNone(dlg.player)
+            history.stop_retired(3000)  # 等播放线程放开录像文件，再删除临时目录
 
 # ---------- 评审后补充 ----------
 def make_ts_source(folder, frames=30, gop=10, name='src.ts'):
