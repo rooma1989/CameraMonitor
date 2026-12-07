@@ -1612,6 +1612,8 @@ class BedsideWindow(QMainWindow):
             except RuntimeError:
                 pass
         self.close_timer.stop()
+        from .history import stop_retired
+        stop_retired()
         self.close_allowed = True
         self.close()
         self.shutdown_complete.emit()

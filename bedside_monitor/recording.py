@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import errno
+import io
 import logging
 import os
 import queue
@@ -26,7 +27,8 @@ import av
 from PySide6.QtCore import QStandardPaths
 
 log = logging.getLogger('bedside.recording')
-_open_output = av.open   # 固定引用：测试替换 av.open 时不影响录像输出
+_open_output = av.open   # 固定引用：测试替换 av.open 时不影响录像输出与模板
+_open_input = av.open
 
 SEGMENT_SECONDS = 30 * 60
 DEFAULT_RETENTION_DAYS = 90
@@ -125,15 +127,12 @@ def active_paths():
 
 @dataclass(frozen=True)
 class VideoParams:
-    """输入视频流参数的纯 Python 拷贝：在解码线程里（输入仍有效时）读取，写盘线程只用拷贝建流，
-    之后绝不再触碰输入流对象。"""
+    """建流所需的纯 Python 拷贝：编码名 + 首个关键帧的原始字节（Annex-B，必带 SPS/PPS）。
+
+    在解码线程里（输入仍有效时）拷贝；写盘线程用它在内存里临时打开一个只读“模板”来建输出流，
+    不依赖视频编码器，文件头里是床旁屏原始的 SPS/PPS，也绝不再触碰输入流对象。"""
     codec: str
-    width: int
-    height: int
-    time_base: Fraction
-    rate: Fraction
-    pix_fmt: str = 'yuv420p'
-    extradata: bytes = b''
+    keyframe: bytes
 
 
 def annexb_parameter_sets(data):
@@ -160,12 +159,11 @@ class RecordingSink:
         try:
             self.container = _open_output(str(self.path), 'w', format='mp4',
                                           options={'movflags': 'frag_keyframe+empty_moov'})
-            self.video = self.container.add_stream(params.codec, rate=params.rate)
-            context = self.video.codec_context
-            context.width, context.height, context.pix_fmt = params.width, params.height, params.pix_fmt
-            context.time_base = params.time_base
-            if params.extradata:
-                context.extradata = params.extradata
+            template = _open_input(io.BytesIO(params.keyframe), format=params.codec)
+            try:
+                self.video = self.container.add_stream_from_template(template.streams.video[0])
+            finally:
+                template.close()
             self.audio = self.resampler = None
             if has_audio:
                 self.audio = self.container.add_stream('aac', rate=AUDIO_RATE)
@@ -493,26 +491,21 @@ class RecordingSession:
         return float(stamp * packet.time_base)
 
     # ---- 对外 ----
-    def _capture(self, packet, size):
-        """在解码线程里（输入流仍有效）拷贝建流所需参数；缺 extradata/宽高时返回 None，等下一个关键帧。
+    def _capture(self, packet):
+        """在解码线程里（输入流仍有效）拷贝建流所需参数；关键帧里没有 SPS/PPS 时返回 None，等下一个关键帧。
 
-        床旁屏的 SDP 没有 sprop-parameter-sets，SPS/PPS 只在关键帧里，探测窗口内常拿不到。"""
+        床旁屏的 SDP 没有 sprop-parameter-sets，SPS/PPS 只在关键帧里。宽高由写盘端从 SPS 得到，
+        不再依赖首个解码帧。"""
         context = self.video_stream.codec_context
-        width, height = size if size else (context.width or 0, context.height or 0)
-        if not width or not height:
-            return None
         name = context.name
-        extradata = bytes(context.extradata) if context.extradata else b''
-        if name == 'h264':
-            # 写盘端只认 Annex-B 形式的 SPS/PPS：优先取关键帧包里带的，其次取同为 Annex-B 形式的流参数。
-            keyed = annexb_parameter_sets(bytes(packet))
-            extradata = keyed or (extradata if extradata.startswith((b'\x00\x00\x01', b'\x00\x00\x00\x01')) else b'')
-            if not extradata:
+        data = bytes(packet)
+        if name == 'h264' and not annexb_parameter_sets(data):
+            # 关键帧里没有参数集：用同为 Annex-B 形式的流参数补在前面；否则等下一个关键帧。
+            extradata = bytes(context.extradata) if context.extradata else b''
+            if not extradata.startswith((b'\x00\x00\x01', b'\x00\x00\x00\x01')) or not annexb_parameter_sets(extradata):
                 return None
-        stream = self.video_stream
-        rate = stream.average_rate or getattr(stream, 'guessed_rate', None) or Fraction(25)
-        return VideoParams(name, int(width), int(height), Fraction(1, 90000),
-                           Fraction(rate), str(context.pix_fmt or 'yuv420p'), extradata)
+            data = extradata + data
+        return VideoParams(name, data)
 
     def _waiting(self):
         now = self.clock()
@@ -526,8 +519,9 @@ class RecordingSession:
         if self.video_stream.codec_context.name != 'h264':
             return [packet]
         if self._annexb is None:
-            head = bytes(packet)[:4]
-            self._annexb = head.startswith(b'\x00\x00\x01') or head == b'\x00\x00\x00\x01'
+            # avcC 的 extradata 以 0x01 开头；没有 extradata（RTSP 无 sprop）的流是 Annex-B。
+            extradata = self.video_stream.codec_context.extradata
+            self._annexb = not (extradata and bytes(extradata)[:1] == b'\x01')
         if self._annexb:
             return [packet]
         if self._bsf is None:
@@ -535,7 +529,7 @@ class RecordingSession:
             self._bsf = BitStreamFilterContext('h264_mp4toannexb', self.video_stream)
         return self._bsf.filter(packet)
 
-    def video(self, packet, size=None):
+    def video(self, packet):
         generation, spec = self.get_spec()
         if generation != self.generation:
             self.generation, self.failed, self.retry_at, self.wait_since = generation, False, 0.0, None
@@ -550,9 +544,9 @@ class RecordingSession:
             self._note('录像失败：' + describe_error(exc))
             return
         for item in converted:
-            self._video(item, spec, size)
+            self._video(item, spec)
 
-    def _video(self, packet, spec, size):
+    def _video(self, packet, spec):
         t = self._time(packet)
         if t is None:
             return
@@ -567,9 +561,9 @@ class RecordingSession:
                 return
             if self.clock() < self.retry_at:
                 return
-            params = self._capture(packet, size)
+            params = self._capture(packet)
             if params is None:
-                self._waiting()   # 关键帧里还没有可用的参数集/宽高
+                self._waiting()   # 关键帧里还没有可用的参数集
                 return
             self.wait_since = None
             self.segment += 1

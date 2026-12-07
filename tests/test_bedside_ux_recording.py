@@ -850,11 +850,10 @@ class ReviewFixTests(unittest.TestCase):
                 continue
             index += 1
             try:
-                frames = packet.decode()
+                packet.decode()
             except av.error.InvalidDataError:
-                frames = []      # 到第一个关键帧前解不出来
-            size = (frames[0].width, frames[0].height) if frames else None
-            s.video(packet, size)
+                pass             # 到第一个关键帧前解不出来
+            s.video(packet)
             if index <= 20:
                 self.assertEqual(self.all_files(), [], '没有可用参数前不建文件')
         s.close()
@@ -898,7 +897,7 @@ class ReviewFixTests(unittest.TestCase):
         s = RecordingSession(stub, None, lambda: (1, spec), self.errors.append)
         with av.open(src) as source:
             packet = next(p for p in source.demux(source.streams.video[0]) if p.size and p.is_keyframe)
-            s.video(packet, (160, 90))
+            s.video(packet)
         self.assertTrue(entered.wait(5))
         writer = s.writer
         with patch('bedside_monitor.recording.CLOSE_TIMEOUT', 0.2):
@@ -1213,6 +1212,7 @@ class HistoryReviewTests(unittest.TestCase):
             stopped = False; deleted = False
             def stop(self_): self_.stopped = True
             def wait(self_, ms=None): return False          # 线程没来得及结束
+            def isFinished(self_): return False
             def deleteLater(self_): self_.deleted = True
         with tempfile.TemporaryDirectory() as d:
             dlg = HistoryDialog(d); self.addCleanup(dlg.deleteLater); settle(dlg)
@@ -1249,6 +1249,176 @@ class HistoryReviewTests(unittest.TestCase):
         with patch('bedside_monitor.history.list_recordings', side_effect=scan):
             dlg = HistoryDialog('/nowhere'); self.addCleanup(dlg.deleteLater); settle(dlg)
         self.assertTrue(seen and seen[0] is not main)
+
+# ---------- 终审补充 ----------
+def parse_avcc(extradata):
+    """从 avcC 里取出 (SPS 列表, PPS 列表)。"""
+    data, pos = bytes(extradata), 5
+    count, pos = data[pos] & 0x1f, pos + 1
+    sps, pps = [], []
+    for _ in range(count):
+        n = int.from_bytes(data[pos:pos + 2], 'big'); sps.append(data[pos + 2:pos + 2 + n]); pos += 2 + n
+    count, pos = data[pos], pos + 1
+    for _ in range(count):
+        n = int.from_bytes(data[pos:pos + 2], 'big'); pps.append(data[pos + 2:pos + 2 + n]); pos += 2 + n
+    return sps, pps
+
+
+def split_annexb(blob):
+    import re
+    starts = [m.start() for m in re.finditer(b'\x00\x00\x01', blob)]
+    return [blob[st + 3:(starts[i + 1] if i + 1 < len(starts) else len(blob))].rstrip(b'\x00') for i, st in enumerate(starts)]
+
+
+class NoEncoderContainer:
+    """包住真实输出容器：只要有人为视频建编码器流就失败。"""
+    def __init__(self, real):
+        self._real, self.added = real, []
+    def add_stream(self, name, *args, **kwargs):
+        self.added.append(name)
+        if name in ('h264', 'libx264', 'hevc', 'libx265'):
+            raise AssertionError('录像不应创建视频编码器')
+        return self._real.add_stream(name, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class TemplateHeaderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        self.dir = self.tmp.name
+        self.errors = []
+
+    def record(self, src, spec, **kw):
+        container = av.open(src, options=kw.get('options') or {})
+        self.addCleanup(container.close)
+        video = container.streams.video[0]
+        real = recording._open_output
+        made = []
+        def wrapped(*a, **k):
+            made.append(NoEncoderContainer(real(*a, **k))); return made[-1]
+        s = RecordingSession(video, None, lambda: (1, spec), self.errors.append)
+        with patch('bedside_monitor.recording._open_output', wrapped):
+            keyframe = None
+            for packet in container.demux(video):
+                if packet.size and packet.is_keyframe and keyframe is None:
+                    keyframe = bytes(packet)
+                if packet.size:
+                    s.video(packet)
+            s.close()
+        return keyframe, made
+
+    def test_header_has_the_original_sps_pps_and_no_video_encoder_is_created(self):
+        src = make_ts_source(self.dir, frames=30, gop=10)
+        spec = RecordingSpec(self.dir + '/rec', '甲', 'A')
+        keyframe, made = self.record(src, spec)
+        self.assertEqual(self.errors, [])
+        (row,) = list_recordings(spec.directory)
+        self.assertEqual(inspect(row['path'])['frames'], 30)
+        self.assertEqual([m.added for m in made], [[]], '只有视频模板建流，没有 add_stream(视频编码器)')
+        original = split_annexb(keyframe)
+        want_sps = [n for n in original if n[0] & 0x1f == 7]; want_pps = [n for n in original if n[0] & 0x1f == 8]
+        with av.open(row['path']) as out:
+            sps, pps = parse_avcc(out.streams.video[0].codec_context.extradata)
+            self.assertEqual((out.streams.video[0].codec_context.width, out.streams.video[0].codec_context.height), (160, 90))
+        self.assertEqual(sps, want_sps); self.assertEqual(pps, want_pps)
+
+    def test_stream_without_extradata_still_gets_original_sps_from_keyframe(self):
+        src = make_cut_ts(self.dir)
+        spec = RecordingSpec(self.dir + '/rec2', '甲', 'A')
+        keyframe, made = self.record(src, spec, options={'probesize': '2000', 'analyzeduration': '1000'})
+        self.assertEqual(self.errors, [])
+        (row,) = list_recordings(spec.directory)
+        self.assertEqual(inspect(row['path'])['frames'], 50)
+        with av.open(row['path']) as out:
+            sps, _pps = parse_avcc(out.streams.video[0].codec_context.extradata)
+        self.assertEqual(sps, [n for n in split_annexb(keyframe) if n[0] & 0x1f == 7])
+
+
+# ---------- 解码错误上限 ----------
+def fake_packet(decode):
+    return types.SimpleNamespace(stream=types.SimpleNamespace(type='video'), decode=decode, size=1, dts=None, pts=None,
+                                 time_base=None, is_keyframe=False)
+
+
+def bad_decode():
+    raise av.error.InvalidDataError(1094995529, 'bad')
+
+
+class DecodeErrorLimitTests(unittest.TestCase):
+    def frames(self, packets, step=1.0):
+        decoder = BedsideDecoder('rtsp://x')
+        video = types.SimpleNamespace(codec_context=types.SimpleNamespace(name='h264', extradata=None))
+        source = types.SimpleNamespace(demux=lambda *a: iter(packets))
+        clock = {'t': 0.0}
+        def now():
+            clock['t'] += step; return clock['t']
+        with patch('bedside_monitor.video.time.monotonic', now):
+            return list(decoder._frames(source, video, None))
+
+    def test_persistent_bad_packets_before_first_frame_raise_after_keyframe_wait(self):
+        with self.assertRaises(av.error.InvalidDataError):
+            self.frames([fake_packet(bad_decode) for _ in range(12)])
+
+    def test_few_bad_packets_before_first_frame_are_skipped(self):
+        good = fake_packet(lambda: ['frame-a'])
+        out = self.frames([fake_packet(bad_decode) for _ in range(3)] + [good, fake_packet(bad_decode), good])
+        self.assertEqual(out, ['frame-a', 'frame-a'])
+
+    def test_after_a_frame_three_seconds_of_bad_packets_raise(self):
+        good = fake_packet(lambda: ['frame-a'])
+        with self.assertRaises(av.error.InvalidDataError):
+            self.frames([good] + [fake_packet(bad_decode) for _ in range(6)])
+        # 出帧后短暂坏包（不到 3 秒）不重连
+        self.assertEqual(self.frames([good, fake_packet(bad_decode), fake_packet(bad_decode), good]), ['frame-a', 'frame-a'])
+
+    def test_run_reconnects_on_persistent_bad_stream_instead_of_freezing(self):
+        decoder = BedsideDecoder('rtsp://x')
+        codec = types.SimpleNamespace(thread_count=0, skip_frame='DEFAULT', flags=0, name='h264', extradata=None)
+        source = types.SimpleNamespace(streams=types.SimpleNamespace(video=[types.SimpleNamespace(thread_type='', codec_context=codec)], audio=[]),
+                                       demux=lambda *a: iter([fake_packet(bad_decode) for _ in range(20)]),
+                                       __enter__=None)
+        class Ctx:
+            def __enter__(self_): return source
+            def __exit__(self_, *a): return False
+        recovered = []
+        decoder.recovering.connect(lambda text: (recovered.append(text), decoder.cancel.set()))
+        clock = {'t': 0.0}
+        def now():
+            clock['t'] += 1.0; return clock['t']
+        with patch('bedside_monitor.video.av.open', return_value=Ctx()), patch('bedside_monitor.video.time.monotonic', now):
+            decoder.run()
+        self.assertTrue(recovered, '持续坏流必须进入断开+重连，而不是定格')
+
+
+class HistoryRetireTests(unittest.TestCase):
+    def fake(self, finished):
+        from PySide6.QtCore import QObject, Signal as Sig
+        class P(QObject):
+            opened = Sig(float); frame = Sig(object, float); failed = Sig(str); ended = Sig(); finished = Sig()
+            stopped = 0; deleted = False
+            def stop(self_): self_.stopped += 1
+            def wait(self_, ms=None): return False
+            def isFinished(self_): return finished
+            def deleteLater(self_): self_.deleted = True
+        return P()
+
+    def test_already_finished_player_is_released_immediately(self):
+        import bedside_monitor.history as history
+        with tempfile.TemporaryDirectory() as d:
+            dlg = HistoryDialog(d); self.addCleanup(dlg.deleteLater); settle(dlg)
+            player = self.fake(True); dlg.player = player
+            dlg.stop_player()
+            self.assertTrue(player.deleted); self.assertNotIn(player, history._RETIRED)
+
+    def test_stop_retired_stops_every_pending_player_on_quit(self):
+        import bedside_monitor.history as history
+        a, b = self.fake(False), self.fake(False)
+        history._RETIRED.update({a, b})
+        self.addCleanup(history._RETIRED.clear)
+        history.stop_retired(10)
+        self.assertEqual((a.stopped, b.stopped), (1, 1))
+
 
 
 if __name__ == '__main__':

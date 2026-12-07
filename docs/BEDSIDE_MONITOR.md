@@ -61,3 +61,8 @@ macOS 输出 `dist/Bedside Monitor.app`；Windows 输出独立 `BedsideMonitor.e
 现场仍需：正式授权码和机构开关、同网段设备、真实认领/释放、拔网线/崩溃恢复、报警清除、DHCP 换 IP、30 分钟连续播放及首帧和延迟测量。没有真实设备时的 UI 预览使用合成数据，不代表现场验收。
 
 本次本地验证：22 个新增专项、全仓 573 个 unittest 均通过；真实本机 HTTP/WS 模拟端到端及跨仓库 PHP 实际 Controller/中间件/WS 链路均通过；PyAV 对本地合成 H.264 实际解码并输出 QImage 通过；Qt 1024/1440 宽度窗口与合成截图已核对；macOS arm64 `.app` 构建通过。原 CameraMonitor 全量测试仍会输出已有 Qt 窗口定时回调清理警告，旧软件文件没有修改。Windows `.exe` 构建与现场 RTSP 指标未在本机验证。
+
+### 录像封装说明（终审补充）
+
+- 录像不创建视频编码器：写入线程用首个关键帧（Annex-B 原字节）打开模板，`add_stream_from_template` 建视频流，输出文件头的 SPS/PPS 与设备原始一致；音频仍为 AAC。
+- 解码遇到 `InvalidDataError`：首帧前最多忽略 8 秒（等关键帧），出帧后连续 3 秒解不出帧则抛出，走原有断线重连。

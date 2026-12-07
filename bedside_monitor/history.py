@@ -172,6 +172,13 @@ MAX_ROWS = 2000
 _RETIRED = set()   # 还没结束的播放线程：在结束前由这里持有引用，绝不硬销毁
 
 
+def stop_retired(timeout_ms=1000):
+    """程序退出时：对还没结束的播放线程逐个 stop 并限时等待。"""
+    for player in list(_RETIRED):
+        player.stop()
+        player.wait(timeout_ms)
+
+
 def scan_directory(directory):
     """后台线程里调用：（目录是否存在, 录像列表）。"""
     return Path(directory).is_dir(), list_recordings(directory)
@@ -386,7 +393,10 @@ class HistoryDialog(QDialog):
             if not player.wait(500):
                 # 没来得及结束：不硬销毁也不无限阻塞界面线程，结束后再释放。
                 _RETIRED.add(player)
-                player.finished.connect(lambda p=player: (_RETIRED.discard(p), p.deleteLater()))
+                release = lambda p=player: (_RETIRED.discard(p), p.deleteLater())
+                player.finished.connect(release)
+                if player.isFinished():   # 连接前刚好结束：信号已错过，立即释放
+                    release()
             else:
                 player.deleteLater()
         self.pause_button.setEnabled(False)

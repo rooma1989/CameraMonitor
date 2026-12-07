@@ -12,6 +12,10 @@ from camera_monitor.playback import Decoder
 from camera_monitor.live_edge import LiveEdge
 
 
+KEYFRAME_WAIT = 8.0    # 首帧出来之前，最多容忍多久的解码错误（从 GOP 中间接入）
+STALL_SECONDS = 3.0    # 出过帧之后，持续解码错误超过这么久就重连
+
+
 def live_options(listen=False):
     return {'rtsp_transport': 'tcp', 'allowed_media_types': 'video+audio' if listen else 'video', 'rw_timeout': '2500000',
             'probesize': '500000', 'analyzeduration': '300000', 'max_delay': '200000',
@@ -50,6 +54,7 @@ class BedsideDecoder(Decoder):
                                    on_active=self.recording_active.emit)
         resampler = av.AudioResampler(format='s16', layout='mono', rate=16000) if audio is not None else None
         audio_ready = False
+        bad_since, got_frame = None, False
         try:
             for packet in source.demux(*((video, audio) if audio is not None else (video,))):
                 if self.cancel.is_set():
@@ -58,9 +63,17 @@ class BedsideDecoder(Decoder):
                     try:
                         frames = packet.decode()
                     except av.error.InvalidDataError:
-                        frames = []   # 从 GOP 中间接入时到关键帧前的包解不出来：跳过，不重连；录像仍等关键帧
-                    size = (frames[0].width, frames[0].height) if frames else None
-                    session.video(packet, size)   # 先解码再交给录像：写盘线程会改写包的时间戳
+                        # 从 GOP 中间接入时到关键帧前的包解不出来：有限时间内跳过，不重连；
+                        # 首帧前最多 KEYFRAME_WAIT 秒，出过帧后持续坏包超过 STALL_SECONDS 就抛出，走断开+重连。
+                        frames = []
+                        now = time.monotonic()
+                        bad_since = now if bad_since is None else bad_since
+                        if now - bad_since > (STALL_SECONDS if got_frame else KEYFRAME_WAIT):
+                            raise
+                    else:
+                        if frames:
+                            bad_since, got_frame = None, True
+                    session.video(packet)   # 先解码再交给录像：写盘线程会改写包的时间戳
                     yield from frames
                 elif resampler is not None:
                     try:
