@@ -526,6 +526,7 @@ class Tile(QFrame):
 class BedsideWindow(QMainWindow):
     shutdown_complete = Signal()
     space_paused_changed = Signal(bool)
+    retention_counted = Signal(int, int)
     def __init__(self, controller, settings, autostart=None, decoder_factory=BedsideDecoder):
         super().__init__()
         self.controller, self.settings = controller, settings
@@ -643,6 +644,7 @@ class BedsideWindow(QMainWindow):
         self.cleanup_running = False
         self.disk_guard = DiskGuard(on_change=self.space_paused_changed.emit)
         self.space_paused_changed.connect(self.show_space_paused)
+        self.retention_counted.connect(self.confirm_retention)
         self.record_action = self.settings_menu.addAction('录制视频')
         self.record_action.setCheckable(True)
         self.record_action.setChecked(self.recording_enabled)
@@ -1222,7 +1224,8 @@ class BedsideWindow(QMainWindow):
             f'· 默认保留 {self.recording_days} 天，到期自动删除；\n'
             f'· 保存位置所在磁盘剩余空间低于 {MIN_FREE_BYTES // 1024 ** 3}GB 时，会自动从最旧的录像开始删除；'
             '仍不够则暂停录像，空间恢复后自动继续；\n'
-            '· 保存位置和保留天数都可以在“设置”里修改。')
+            '· 保存位置和保留天数都可以在“设置”里修改；\n'
+            '· 如果保存位置无法创建（例如没有权限），请在“设置”里改到其他磁盘。')
 
     def show_space_paused(self, paused):
         if paused:
@@ -1271,11 +1274,18 @@ class BedsideWindow(QMainWindow):
         if not ok:
             return
         if days < self.recording_days:
-            count = cleanup_old(self.recording_dir, days, dry_run=True)
-            if count and QMessageBox.question(self, '缩短保留天数', f'改为保留 {days} 天后，将立即删除 {count} 个更早的录像，无法恢复。是否继续？',
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-                return
+            # 预演计数要扫描目录：放到后台线程，结果回到界面线程再确认。
+            directory = self.recording_dir
+            threading.Thread(target=lambda: self.retention_counted.emit(days, cleanup_old(directory, days, dry_run=True)),
+                             daemon=True).start()
+            return
+        self.set_retention_days(days)
+
+    def confirm_retention(self, days, count):
+        if count and QMessageBox.question(self, '缩短保留天数', f'改为保留 {days} 天后，将立即删除 {count} 个更早的录像，无法恢复。是否继续？',
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
         self.set_retention_days(days)
 
     def set_retention_days(self, days):

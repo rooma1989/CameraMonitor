@@ -123,10 +123,34 @@ def active_paths():
         return set(_active)
 
 
+@dataclass(frozen=True)
+class VideoParams:
+    """输入视频流参数的纯 Python 拷贝：在解码线程里（输入仍有效时）读取，写盘线程只用拷贝建流，
+    之后绝不再触碰输入流对象。"""
+    codec: str
+    width: int
+    height: int
+    time_base: Fraction
+    rate: Fraction
+    pix_fmt: str = 'yuv420p'
+    extradata: bytes = b''
+
+
+def annexb_parameter_sets(data):
+    """从 Annex-B 的 H.264 关键帧包里取出 SPS(7)/PPS(8)，以 Annex-B 形式拼成 extradata；没有则返回空。"""
+    starts = [m.start() for m in re.finditer(b'\x00\x00\x01', data)]
+    out = []
+    for i, start in enumerate(starts):
+        nal = data[start + 3:(starts[i + 1] if i + 1 < len(starts) else len(data))].rstrip(b'\x00')
+        if nal and nal[0] & 0x1f in (7, 8):
+            out.append(b'\x00\x00\x00\x01' + nal)
+    return b''.join(out)
+
+
 class RecordingSink:
     """一个 MP4 文件。只能在写盘线程里使用；文件头在收到第一个包（关键帧）时才写。"""
 
-    def __init__(self, path, video, audio=None):
+    def __init__(self, path, params, has_audio=False):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with _active_lock:
@@ -136,9 +160,14 @@ class RecordingSink:
         try:
             self.container = _open_output(str(self.path), 'w', format='mp4',
                                           options={'movflags': 'frag_keyframe+empty_moov'})
-            self.video = self.container.add_stream_from_template(video)
+            self.video = self.container.add_stream(params.codec, rate=params.rate)
+            context = self.video.codec_context
+            context.width, context.height, context.pix_fmt = params.width, params.height, params.pix_fmt
+            context.time_base = params.time_base
+            if params.extradata:
+                context.extradata = params.extradata
             self.audio = self.resampler = None
-            if audio is not None:
+            if has_audio:
                 self.audio = self.container.add_stream('aac', rate=AUDIO_RATE)
                 self.audio.layout = 'mono'
                 self.resampler = av.AudioResampler(format='fltp', layout='mono', rate=AUDIO_RATE, frame_size=1024)
@@ -216,7 +245,8 @@ def default_free(path):
 
 def ensure_space(directory, min_free=MIN_FREE_BYTES, free_func=default_free, protected=()):
     """剩余空间不足 min_free 时从最旧的录像开始删，直到恢复；只删符合命名规则的文件，不删正在写入的。
-    删光仍不够返回 False。"""
+
+    先算“当前剩余 + 可删录像总大小”：即使全删也不够就一个都不删（避免白白删光历史录像），直接返回 False。"""
     protected = {Path(p) for p in protected} | active_paths()
     try:
         free = free_func(directory)
@@ -224,9 +254,11 @@ def ensure_space(directory, min_free=MIN_FREE_BYTES, free_func=default_free, pro
         return True   # 查询不到剩余空间时不阻止录像
     if free >= min_free:
         return True
-    for row in sorted(list_recordings(directory), key=lambda r: (r['started'], r['path'])):
-        if Path(row['path']) in protected:
-            continue
+    rows = [r for r in sorted(list_recordings(directory), key=lambda r: (r['started'], r['path']))
+            if Path(r['path']) not in protected]
+    if free + sum(r['size'] for r in rows) < min_free:
+        return False
+    for row in rows:
         try:
             os.remove(row['path'])
         except OSError as exc:
@@ -268,7 +300,7 @@ class RecordingWriter(threading.Thread):
         super().__init__(daemon=True, name='bedside-recording')
         self.q = queue.Queue(maxsize)
         self.notify, self.active = notify, active
-        self.abort_upto = 0
+        self._abort_upto = 0
         self.halt = False
         self.muxed_segment = 0
         self._failure = None
@@ -283,8 +315,14 @@ class RecordingWriter(threading.Thread):
         except queue.Full:
             return False
 
+    @property
+    def abort_upto(self):
+        with self._lock:
+            return self._abort_upto
+
     def abort(self, segment):
-        self.abort_upto = max(self.abort_upto, segment)
+        with self._lock:   # 解码线程与写盘线程都会改：读-改-写必须在锁内
+            self._abort_upto = max(self._abort_upto, segment)
 
     def take_failure(self):
         with self._lock:
@@ -319,7 +357,7 @@ class RecordingWriter(threading.Thread):
             self._close_sink()
 
     def _fail(self, segment, exc):
-        self.abort_upto = max(self.abort_upto, segment)
+        self.abort(segment)
         space = isinstance(exc, SpaceError) or describe_error(exc) == '磁盘空间不足'
         text = SPACE_TEXT if space else '录像失败：' + describe_error(exc)
         log.warning('录像已停止：%s（%s）', text, type(exc).__name__)
@@ -350,10 +388,11 @@ class RecordingWriter(threading.Thread):
                 continue
             try:
                 if kind == 'open':
-                    spec, started, video, audio = payload
+                    spec, started, params, has_audio = payload
+                    self._close_sink()   # 新文件前先收尾上一个，避免句柄泄漏/写入中集合残留
                     if spec.guard is not None and not spec.guard.ensure(spec.directory):
                         raise SpaceError()
-                    self.sink = RecordingSink(build_path(spec, started), video, audio)
+                    self.sink = RecordingSink(build_path(spec, started), params, has_audio)
                     self.sink_segment = segment
                 elif kind == 'video' and self.sink is not None:
                     self.sink.write_video(payload)
@@ -384,6 +423,7 @@ class RecordingSession:
         self.on_active = on_active or (lambda _v: None)
         self.max_seconds, self.clock, self.now, self.queue_max = max_seconds, clock, now, queue_max
         self.writer = None
+        self._annexb, self._bsf = None, None
         self.segment = self.active_segment = 0
         self.opened_at = 0.0
         self.last_t = None
@@ -453,7 +493,49 @@ class RecordingSession:
         return float(stamp * packet.time_base)
 
     # ---- 对外 ----
-    def video(self, packet):
+    def _capture(self, packet, size):
+        """在解码线程里（输入流仍有效）拷贝建流所需参数；缺 extradata/宽高时返回 None，等下一个关键帧。
+
+        床旁屏的 SDP 没有 sprop-parameter-sets，SPS/PPS 只在关键帧里，探测窗口内常拿不到。"""
+        context = self.video_stream.codec_context
+        width, height = size if size else (context.width or 0, context.height or 0)
+        if not width or not height:
+            return None
+        name = context.name
+        extradata = bytes(context.extradata) if context.extradata else b''
+        if name == 'h264':
+            # 写盘端只认 Annex-B 形式的 SPS/PPS：优先取关键帧包里带的，其次取同为 Annex-B 形式的流参数。
+            keyed = annexb_parameter_sets(bytes(packet))
+            extradata = keyed or (extradata if extradata.startswith((b'\x00\x00\x01', b'\x00\x00\x00\x01')) else b'')
+            if not extradata:
+                return None
+        stream = self.video_stream
+        rate = stream.average_rate or getattr(stream, 'guessed_rate', None) or Fraction(25)
+        return VideoParams(name, int(width), int(height), Fraction(1, 90000),
+                           Fraction(rate), str(context.pix_fmt or 'yuv420p'), extradata)
+
+    def _waiting(self):
+        now = self.clock()
+        if self.wait_since is None:
+            self.wait_since = now
+        elif now - self.wait_since >= KEYFRAME_WAIT and not self.noted:
+            self._note('录像等待关键帧')
+
+    def _to_annexb(self, packet):
+        """H.264 统一成 Annex-B 再交给写盘线程（AVCC 形式的包在解码线程里用 bsf 转换；RTSP 本来就是 Annex-B）。"""
+        if self.video_stream.codec_context.name != 'h264':
+            return [packet]
+        if self._annexb is None:
+            head = bytes(packet)[:4]
+            self._annexb = head.startswith(b'\x00\x00\x01') or head == b'\x00\x00\x00\x01'
+        if self._annexb:
+            return [packet]
+        if self._bsf is None:
+            from av.bitstream import BitStreamFilterContext
+            self._bsf = BitStreamFilterContext('h264_mp4toannexb', self.video_stream)
+        return self._bsf.filter(packet)
+
+    def video(self, packet, size=None):
         generation, spec = self.get_spec()
         if generation != self.generation:
             self.generation, self.failed, self.retry_at, self.wait_since = generation, False, 0.0, None
@@ -461,6 +543,16 @@ class RecordingSession:
         self._poll_writer()
         if spec is None or self.failed or packet.size == 0:
             return
+        try:
+            converted = self._to_annexb(packet)
+        except Exception as exc:
+            self.failed = True
+            self._note('录像失败：' + describe_error(exc))
+            return
+        for item in converted:
+            self._video(item, spec, size)
+
+    def _video(self, packet, spec, size):
         t = self._time(packet)
         if t is None:
             return
@@ -471,19 +563,19 @@ class RecordingSession:
                 self._end_segment()          # 满 30 分钟：等到关键帧再切，并以它作为新文件首包
         if not self.active_segment:
             if not packet.is_keyframe:
-                now = self.clock()
-                if self.wait_since is None:
-                    self.wait_since = now
-                elif now - self.wait_since >= KEYFRAME_WAIT and not self.noted:
-                    self._note('录像等待关键帧')
+                self._waiting()
                 return
             if self.clock() < self.retry_at:
+                return
+            params = self._capture(packet, size)
+            if params is None:
+                self._waiting()   # 关键帧里还没有可用的参数集/宽高
                 return
             self.wait_since = None
             self.segment += 1
             self.active_segment, self.opened_at = self.segment, self.clock()
             self._ensure_writer()
-            self._send('open', (spec, self.now(), self.video_stream, self.audio_stream))
+            self._send('open', (spec, self.now(), params, self.audio_stream is not None))
             if not self.active_segment:
                 return
         self.last_t = t

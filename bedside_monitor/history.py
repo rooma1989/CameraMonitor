@@ -169,6 +169,12 @@ class FilePlayer(QThread):
 
 
 MAX_ROWS = 2000
+_RETIRED = set()   # 还没结束的播放线程：在结束前由这里持有引用，绝不硬销毁
+
+
+def scan_directory(directory):
+    """后台线程里调用：（目录是否存在, 录像列表）。"""
+    return Path(directory).is_dir(), list_recordings(directory)
 
 
 class HistoryDialog(QDialog):
@@ -183,6 +189,7 @@ class HistoryDialog(QDialog):
         self.rows, self.shown = [], []
         self.scan_token = 0
         self.scanning = False
+        self.dir_exists = True
         self.scanned.connect(self.scan_done)
         self.player = None
         self.duration = 0.0
@@ -288,14 +295,14 @@ class HistoryDialog(QDialog):
         self.scanning = True
         self.apply_filter()
         if wait:
-            self.scan_done(token, list_recordings(directory))
+            self.scan_done(token, scan_directory(directory))
             return
-        threading.Thread(target=lambda: self.scanned.emit(token, list_recordings(directory)), daemon=True).start()
+        threading.Thread(target=lambda: self.scanned.emit(token, scan_directory(directory)), daemon=True).start()
 
-    def scan_done(self, token, rows):
+    def scan_done(self, token, result):
         if token != self.scan_token:
             return   # 过期的扫描结果（目录已换或又刷新过）
-        self.rows, self.scanning = rows, False
+        (self.dir_exists, self.rows), self.scanning = result, False
         self.apply_filter()
 
     def current_filter(self):
@@ -320,7 +327,7 @@ class HistoryDialog(QDialog):
                 self.table.setItem(index, column, item)
         if self.scanning and not self.rows:
             text = '正在读取录像…'
-        elif not Path(self.directory).is_dir():
+        elif not self.rows and not self.dir_exists:
             text = '录像保存位置不存在或无法访问。开启“录制视频”后会自动创建。'
         elif not self.rows:
             text = '还没有录像。在设置中打开“录制视频”后，这里会出现录像。'
@@ -357,7 +364,7 @@ class HistoryDialog(QDialog):
         self.stop_player()
         self.video.setText('正在打开…')
         self.duration = 0.0
-        player = FilePlayer(recording['path'], self)
+        player = FilePlayer(recording['path'])
         player.opened.connect(self.player_opened)
         player.frame.connect(self.show_frame)
         player.failed.connect(self.player_failed)
@@ -376,8 +383,12 @@ class HistoryDialog(QDialog):
                 except (RuntimeError, TypeError):
                     pass
             player.stop()
-            player.wait()   # 等线程真正结束再销毁，避免“线程仍在运行时被销毁”
-            player.deleteLater()
+            if not player.wait(500):
+                # 没来得及结束：不硬销毁也不无限阻塞界面线程，结束后再释放。
+                _RETIRED.add(player)
+                player.finished.connect(lambda p=player: (_RETIRED.discard(p), p.deleteLater()))
+            else:
+                player.deleteLater()
         self.pause_button.setEnabled(False)
         self.slider.setEnabled(False)
         self.time_label.setText('00:00 / 00:00')

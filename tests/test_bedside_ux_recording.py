@@ -3,6 +3,8 @@ import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import errno
 import tempfile
+import types
+from fractions import Fraction
 import threading
 import time
 import unittest
@@ -780,6 +782,22 @@ def make_ts_source(folder, frames=30, gop=10, name='src.ts'):
     return path
 
 
+def make_cut_ts(folder):
+    """90 帧、GOP=40 的 TS，从第 5 个包（GOP 中间）截开：开头约 36 帧都不是关键帧。"""
+    src = make_ts_source(folder, frames=90, gop=40, name='full.ts')
+    path = str(Path(folder) / 'cut.ts')
+    with av.open(src) as source:
+        template = source.streams.video[0]
+        packets = [p for p in source.demux(template) if p.size]
+        out = av.open(path, 'w', format='mpegts')
+        stream = out.add_stream_from_template(template)
+        for packet in packets[4:]:
+            packet.stream = stream
+            out.mux(packet)
+        out.close()
+    return path
+
+
 def wait_for(predicate, seconds=5):
     deadline = time.time() + seconds
     while not predicate() and time.time() < deadline:
@@ -816,26 +834,81 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(info['frames'], 30)
         self.assertAlmostEqual(info['duration'], 3.0, delta=0.4)
 
-    def test_missing_extradata_and_mid_gop_start_delays_header_to_first_keyframe(self):
-        src = make_ts_source(self.dir, frames=30, gop=10)
-        s, video = self.session(src)
-        video.codec_context.extradata = None          # 缺 SPS/PPS 的模拟
-        with av.open(src) as source:
-            index = 0
-            for packet in source.demux(source.streams.video[0]):
-                index += 1
-                if index == 1:
-                    continue                            # 丢掉第一个关键帧，从 GOP 中间开始
-                if index <= 4:
-                    s.video(packet)                     # 非关键帧：不建文件
-                    self.assertEqual(self.all_files(), [])
-                    continue
-                s.video(packet)
+    def test_no_sprop_stream_cut_mid_gop_records_from_next_keyframe(self):
+        """床旁屏 SDP 没有 sprop-parameter-sets：SPS/PPS 只在关键帧里，探测窗口内拿不到。"""
+        src = make_cut_ts(self.dir)
+        container = av.open(src, options={'probesize': '2000', 'analyzeduration': '1000'})
+        self.addCleanup(container.close)
+        video = container.streams.video[0]
+        self.assertFalse(video.codec_context.extradata, '前提：输入流参数里确实没有 extradata')
+        self.assertEqual((video.codec_context.width, video.codec_context.height), (0, 0))
+        spec = self.spec
+        s = RecordingSession(video, None, lambda: (1, spec), self.errors.append)
+        index = 0
+        for packet in container.demux(video):
+            if not packet.size:
+                continue
+            index += 1
+            try:
+                frames = packet.decode()
+            except av.error.InvalidDataError:
+                frames = []      # 到第一个关键帧前解不出来
+            size = (frames[0].width, frames[0].height) if frames else None
+            s.video(packet, size)
+            if index <= 20:
+                self.assertEqual(self.all_files(), [], '没有可用参数前不建文件')
         s.close()
-        files = self.files()
-        self.assertEqual(len(files), 1)
-        self.assertEqual(inspect(files[0])['frames'], 20)
-        self.assertEqual([f for f in self.all_files() if os.path.getsize(f) == 0], [], '不应留下 0 字节文件')
+        self.assertEqual(self.errors, [])
+        (path,) = self.files()
+        info = inspect(path)
+        self.assertEqual(info['frames'], 50)            # 从第 40 帧关键帧到结尾
+        self.assertAlmostEqual(info['duration'], 5.0, delta=0.3)
+        with av.open(path) as out:
+            self.assertEqual((out.streams.video[0].codec_context.width, out.streams.video[0].codec_context.height), (160, 90))
+
+    def test_avcc_packets_are_converted_to_annexb_before_writing(self):
+        src = make_source(self.dir, frames=30, gop=10, audio=False)
+        s, _ = self.session(src); pump(src, s, with_audio=False); s.close()
+        self.assertEqual(self.errors, [])
+        (path,) = self.files()
+        self.assertEqual(inspect(path)['frames'], 30)
+
+    def test_writer_never_touches_input_stream_after_close(self):
+        """评审复现的段错误：写盘线程限时收尾后，输入容器被关闭，线程仍去读输入流。现在只用拷贝的纯 Python 参数。"""
+        src = make_ts_source(self.dir)
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        class Guard:
+            def ensure(self_, directory):
+                entered.set(); release.wait(10); return True
+        class Stub:
+            closed = False; touched = []
+            def _hit(self_, name):
+                if self_.closed: self_.touched.append(name)
+            @property
+            def codec_context(self_):
+                self_._hit('codec_context')
+                return types.SimpleNamespace(name='h264', width=160, height=90, extradata=b'', pix_fmt='yuv420p')
+            @property
+            def average_rate(self_): self_._hit('average_rate'); return Fraction(10)
+            @property
+            def time_base(self_): self_._hit('time_base'); return Fraction(1, 90000)
+        stub = Stub()
+        spec = RecordingSpec(self.dir + '/stuck', '甲', 'A', Guard())
+        s = RecordingSession(stub, None, lambda: (1, spec), self.errors.append)
+        with av.open(src) as source:
+            packet = next(p for p in source.demux(source.streams.video[0]) if p.size and p.is_keyframe)
+            s.video(packet, (160, 90))
+        self.assertTrue(entered.wait(5))
+        writer = s.writer
+        with patch('bedside_monitor.recording.CLOSE_TIMEOUT', 0.2):
+            s.close()                                   # 写盘线程卡在 ensure：限时返回
+        self.assertTrue(writer.is_alive())
+        stub.closed = True                              # 模拟解码线程随后关闭了输入容器
+        release.set()
+        writer.join(5)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(Stub.touched, [])
 
     def test_zero_byte_files_are_not_listed_and_failures_leave_nothing(self):
         day = Path(self.spec.directory) / '2026-12-07'; day.mkdir(parents=True)
@@ -950,18 +1023,46 @@ class ReviewFixTests(unittest.TestCase):
         gate.set()
 
     # -- 空间 --
-    def test_low_space_deletes_oldest_first_and_never_active_files(self):
+    def _space_fixture(self):
         root = Path(self.dir) / 'space'
         names = ['20261201-000000_甲_A.mp4', '20261202-000000_甲_A.mp4', '20261203-000000_甲_A.mp4', '20261204-000000_甲_A.mp4']
         for name in names:
             folder = root / f'{name[:4]}-{name[4:6]}-{name[6:8]}'; folder.mkdir(parents=True, exist_ok=True)
-            (folder / name).write_bytes(b'x')
-        GB = 1024 ** 3
-        free = lambda _p: 10 * GB + 6 * GB * (4 - len(list_recordings(str(root))))   # 每删一个多 6GB
+            (folder / name).write_bytes(b'x' * 4096)
+        total = lambda: sum(r['size'] for r in list_recordings(str(root)))
+        free = lambda _p: 4096 + (4 * 4096 - total())          # 每删一个多 4KB
+        return root, names, free
+
+    def test_low_space_deletes_oldest_first_and_never_active_files(self):
+        root, names, free = self._space_fixture()
         active = root / '2026-12-01' / names[0]
-        self.assertTrue(ensure_space(str(root), 20 * GB, free, protected={active}))
+        self.assertTrue(ensure_space(str(root), 10 * 1024, free, protected={active}))
         left = sorted(Path(r['path']).name for r in list_recordings(str(root)))
         self.assertEqual(left, [names[0], names[3]], '最旧的受保护文件跳过，其次最旧的先删，恢复后立即停止')
+
+    def test_unreachable_target_deletes_nothing_and_pauses(self):
+        root, names, free = self._space_fixture()
+        # 剩余 4KB + 全部可删 16KB = 20KB < 30KB：即使全删也不够，则一个都不删
+        self.assertFalse(ensure_space(str(root), 30 * 1024, free))
+        self.assertEqual(len(list_recordings(str(root))), 4)
+        # 受保护文件不计入可删总量
+        active = root / '2026-12-01' / names[0]
+        self.assertFalse(ensure_space(str(root), 18 * 1024, free, protected={active}))
+        self.assertEqual(len(list_recordings(str(root))), 4)
+        changes = []
+        guard = DiskGuard(min_free=30 * 1024, free_func=free, on_change=changes.append)
+        self.assertFalse(guard.ensure(str(root))); self.assertTrue(guard.paused); self.assertEqual(changes, [True])
+
+    def test_abort_marker_is_updated_under_a_lock_from_two_threads(self):
+        from bedside_monitor.recording import RecordingWriter
+        w = RecordingWriter(lambda t: None, lambda v: None)
+        def hammer(start):
+            for i in range(start, start + 3000, 2):
+                w.abort(i)
+        threads = [threading.Thread(target=hammer, args=(0,)), threading.Thread(target=hammer, args=(1,))]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(w.abort_upto, 2999)
 
     def test_unrecoverable_space_pauses_and_resumes_automatically(self):
         src = make_source(self.dir, frames=30, gop=5, audio=False)
@@ -1060,7 +1161,7 @@ class ReviewWindowTests(unittest.TestCase):
         w.record_action.setChecked(True)
         self.info.assert_called_once()
         text = self.info.call_args.args[2]
-        for part in (self.dir.name, '90 天', '20GB', '最旧', '设置'):
+        for part in (self.dir.name, '90 天', '20GB', '最旧', '设置', '改到其他磁盘'):
             self.assertIn(part, text)
         w.record_action.setChecked(False); w.record_action.setChecked(True)
         self.info.assert_called_once()
@@ -1082,14 +1183,16 @@ class ReviewWindowTests(unittest.TestCase):
         w.run_space_check().join(3)
         self.assertEqual(calls, [w.recording_dir])
 
-    def test_shortening_retention_asks_with_file_count(self):
+    def test_shortening_retention_asks_with_file_count_without_blocking_ui(self):
+        from PySide6.QtWidgets import QMessageBox
         w = self.window
         w.set_recording_dir(self.dir.name)
         day = Path(self.dir.name) / '2020-01-01'; day.mkdir()
         (day / '20200101-000000_甲_A.mp4').write_bytes(b'x')
         with patch('bedside_monitor.app.QInputDialog.getInt', return_value=(30, True)), \
-                patch('bedside_monitor.app.QMessageBox.question', return_value=__import__('PySide6.QtWidgets', fromlist=['QMessageBox']).QMessageBox.StandardButton.No) as ask:
-            w.choose_retention_days()
+                patch('bedside_monitor.app.QMessageBox.question', return_value=QMessageBox.StandardButton.No) as ask:
+            w.choose_retention_days()               # 预演计数在后台线程
+            self.assertTrue(wait_for(lambda: ask.called))
         self.assertIn('1 个', ask.call_args.args[2])
         self.assertEqual(w.recording_days, 90)
 
@@ -1102,6 +1205,26 @@ class ReviewWindowTests(unittest.TestCase):
 
 
 class HistoryReviewTests(unittest.TestCase):
+    def test_slow_player_is_retired_not_destroyed_or_waited_forever(self):
+        from PySide6.QtCore import QObject, Signal as Sig
+        import bedside_monitor.history as history
+        class Slow(QObject):
+            opened = Sig(float); frame = Sig(object, float); failed = Sig(str); ended = Sig(); finished = Sig()
+            stopped = False; deleted = False
+            def stop(self_): self_.stopped = True
+            def wait(self_, ms=None): return False          # 线程没来得及结束
+            def deleteLater(self_): self_.deleted = True
+        with tempfile.TemporaryDirectory() as d:
+            dlg = HistoryDialog(d); self.addCleanup(dlg.deleteLater); settle(dlg)
+            player = Slow(); dlg.player = player
+            started = time.time(); dlg.stop_player()
+            self.assertLess(time.time() - started, 2)
+            self.assertTrue(player.stopped and not player.deleted)
+            self.assertIn(player, history._RETIRED)
+            player.finished.emit()
+            self.assertTrue(player.deleted); self.assertNotIn(player, history._RETIRED)
+
+
     def test_typing_filters_in_memory_without_rescanning_and_caps_rows(self):
         rows = [dict(path=f'/x/{i}.mp4', started=datetime(2026, 12, 7) - timedelta(minutes=i), name='甲' if i % 2 else '乙',
                      place='A', size=1) for i in range(2005)]

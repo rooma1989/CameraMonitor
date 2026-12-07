@@ -55,8 +55,12 @@ class BedsideDecoder(Decoder):
                 if self.cancel.is_set():
                     return
                 if packet.stream.type == 'video':
-                    frames = packet.decode()
-                    session.video(packet)   # 先解码再交给录像：写盘线程会改写包的时间戳
+                    try:
+                        frames = packet.decode()
+                    except av.error.InvalidDataError:
+                        frames = []   # 从 GOP 中间接入时到关键帧前的包解不出来：跳过，不重连；录像仍等关键帧
+                    size = (frames[0].width, frames[0].height) if frames else None
+                    session.video(packet, size)   # 先解码再交给录像：写盘线程会改写包的时间戳
                     yield from frames
                 elif resampler is not None:
                     try:
