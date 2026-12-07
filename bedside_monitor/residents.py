@@ -22,11 +22,17 @@ def resident_summary(bed):
                 avatar_url=str(data.get('avatar_url') or ''))
 
 
+def resident_name(bed):
+    data = bed.get('resident')
+    data = data if isinstance(data, dict) else {}
+    return str(data.get('name') or resident(bed) or '').strip()
+
+
 def identity_line(bed):
     """左侧床位卡片用：姓名 · 性别 · 年龄 合并成一行，缺哪项省略哪项。"""
     data = bed.get('resident')
     data = data if isinstance(data, dict) else {}
-    name = str(data.get('name') or resident(bed) or '').strip()
+    name = resident_name(bed)
     gender = str(data.get('gender_text') or '').strip()
     age = data.get('age')
     age = f'{age}岁' if isinstance(age, int) and not isinstance(age, bool) and 0 < age <= 130 else ''
@@ -35,9 +41,7 @@ def identity_line(bed):
 
 def occupied_text(bed):
     """床位被其他工作站占用时的卡片提示；不含占用方授权码名、电脑名或设备编号。"""
-    data = bed.get('resident')
-    data = data if isinstance(data, dict) else {}
-    name = str(data.get('name') or resident(bed) or '').strip()
+    name = resident_name(bed)
     return f'{name}老人床头屏被他人调取' if name else '床头屏被他人调取'
 
 

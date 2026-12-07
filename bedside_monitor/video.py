@@ -1,11 +1,13 @@
 """授权RTSP/TCP画面及可选声音；默认不请求音轨，所有媒体仅保留有界内存。"""
 from __future__ import annotations
 
+import threading
 import time
 import av
 from PySide6.QtGui import QImage
 from PySide6.QtCore import Signal
 from .audio import PcmBuffer
+from .recording import RecordingSession
 from camera_monitor.playback import Decoder
 from camera_monitor.live_edge import LiveEdge
 
@@ -18,36 +20,63 @@ def live_options(listen=False):
 
 class BedsideDecoder(Decoder):
     audio_state = Signal(str)
+    recording_state = Signal(str)   # 录像失败的简短中文提示
 
     def __init__(self, *args, listen=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.listen = listen
+        self._rec_lock = threading.Lock()
+        self._rec_spec, self._rec_gen = None, 0
+        self.legacy_path = False   # True=正在走纯视频解码路径，无法中途开始录像
         self.pcm = PcmBuffer()
 
+    def set_recording(self, spec):
+        """UI 线程调用：只登记期望的录像状态（RecordingSpec 或 None），文件操作都在解码线程里做。"""
+        with self._rec_lock:
+            if spec != self._rec_spec:
+                self._rec_spec = spec
+                self._rec_gen += 1
+
+    def _recording_state(self):
+        with self._rec_lock:
+            return self._rec_gen, self._rec_spec
+
+    def _recording_failed(self, text):
+        self.recording_state.emit(text)
+
     def _frames(self, source, video, audio):
-        if audio is None:
-            # Preserve the verified video-only decode path for muted/old devices.
+        if audio is None and self._recording_state()[1] is None:
+            # 不录像且不收听：保持已验证的纯视频解码路径。
+            self.legacy_path = True
             yield from source.decode(video)
             return
-        resampler = av.AudioResampler(format='s16', layout='mono', rate=16000)
+        self.legacy_path = False   # 已走 demux 路径，之后可随时开关录像而无需重连
+        session = RecordingSession(video, audio, self._recording_state, self._recording_failed)
+        resampler = av.AudioResampler(format='s16', layout='mono', rate=16000) if audio is not None else None
         audio_ready = False
-        for packet in source.demux(video, audio):
-            if self.cancel.is_set():
-                return
-            if packet.stream.type == 'video':
-                yield from packet.decode()
-            elif resampler is not None:
-                try:
-                    for sample in packet.decode():
-                        for pcm in resampler.resample(sample):
-                            self.pcm.push(bytes(pcm.planes[0])[:pcm.samples * 2])
-                            if not audio_ready:
-                                audio_ready = True
-                                self.audio_state.emit('playing')
-                except Exception:
-                    self.pcm.clear()
-                    self.audio_state.emit('unavailable')
-                    resampler = None
+        try:
+            for packet in source.demux(*((video, audio) if audio is not None else (video,))):
+                if self.cancel.is_set():
+                    return
+                if packet.stream.type == 'video':
+                    frames = packet.decode()
+                    session.video(packet)   # 先解码再 remux：录像会改写包的时间戳
+                    yield from frames
+                elif resampler is not None:
+                    try:
+                        for sample in packet.decode():
+                            for pcm in resampler.resample(sample):
+                                self.pcm.push(bytes(pcm.planes[0])[:pcm.samples * 2])
+                                if not audio_ready:
+                                    audio_ready = True
+                                    self.audio_state.emit('playing')
+                            session.audio(sample)
+                    except Exception:
+                        self.pcm.clear()
+                        self.audio_state.emit('unavailable')
+                        resampler = None
+        finally:
+            session.close()
 
     def run(self):
         edge = LiveEdge(enter=.5, leave=.2, resync_after=2.0)
@@ -71,25 +100,29 @@ class BedsideDecoder(Decoder):
                         if self.listen and audio is None:
                             self.audio_state.emit('unavailable')
                         session_ready = resync = False
-                        for frame in self._frames(source, video, audio):
-                            if self.cancel.is_set():
-                                break
-                            decision = edge.observe(time.monotonic(), frame.time)
-                            video.codec_context.skip_frame = 'NONREF' if decision.skip_nonref else 'DEFAULT'
-                            if decision.resync:
-                                resync = True
-                                break
-                            if not decision.publish:
-                                continue
-                            width = min(frame.width, self.max_width)
-                            rgb = frame.reformat(width=width, height=max(1, round(frame.height * width / frame.width)), format='rgb24')
-                            plane = rgb.planes[0]
-                            image = QImage(bytes(plane), width, rgb.height, plane.line_size, QImage.Format.Format_RGB888).copy()
-                            with self._lock:
-                                self._frame = image
-                            if not session_ready:
-                                self.received = session_ready = True
-                                self.ready.emit('实时画面')
+                        frames = self._frames(source, video, audio)
+                        try:
+                            for frame in frames:
+                                if self.cancel.is_set():
+                                    break
+                                decision = edge.observe(time.monotonic(), frame.time)
+                                video.codec_context.skip_frame = 'NONREF' if decision.skip_nonref else 'DEFAULT'
+                                if decision.resync:
+                                    resync = True
+                                    break
+                                if not decision.publish:
+                                    continue
+                                width = min(frame.width, self.max_width)
+                                rgb = frame.reformat(width=width, height=max(1, round(frame.height * width / frame.width)), format='rgb24')
+                                plane = rgb.planes[0]
+                                image = QImage(bytes(plane), width, rgb.height, plane.line_size, QImage.Format.Format_RGB888).copy()
+                                with self._lock:
+                                    self._frame = image
+                                if not session_ready:
+                                    self.received = session_ready = True
+                                    self.ready.emit('实时画面')
+                        finally:
+                            frames.close()   # 保证录像文件在断流/停止时被收尾
                 except (av.error.HTTPUnauthorizedError, av.error.HTTPForbiddenError):
                     auth_failed = True
                     with self._lock:
