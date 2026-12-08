@@ -58,8 +58,11 @@ class PolicyTests(unittest.TestCase):
         self.p.call_auto = self.p.sleep_auto = self.p.default_audio = True
         self.p.types = set(); self.p.save(self.settings)
         loaded = AttentionPolicy(self.settings)
-        self.assertTrue(loaded.call_auto and loaded.sleep_auto and loaded.default_audio)
-        self.assertEqual(loaded.types, set())
+        # 旧设置“总开关开 + 类型为空”加载时归一为总开关关，并写回设置
+        self.assertTrue(loaded.call_auto and loaded.default_audio)
+        self.assertFalse(loaded.sleep_auto); self.assertEqual(loaded.types, set())
+        self.assertFalse(AttentionPolicy(self.settings).sleep_auto)
+        self.assertEqual(str(self.settings.value('attention/sleep_auto')).lower(), 'false')
 
     def test_legacy_and_malformed_events_never_guess_alarm_type_or_time(self):
         self.p.call_auto = self.p.sleep_auto = True
@@ -296,12 +299,29 @@ class AttentionLinkageTests(unittest.TestCase):
         w = self.window
         for k, a in w.alarm_type_actions.items():
             if k not in ('alarmSitup', 'alarmOnBed'): a.trigger()
-        self.assertTrue(w.sleep_auto_action.isChecked())
+        # 总开关本来是关的：取消类型不得把它打开
+        self.assertFalse(w.sleep_auto_action.isChecked()); self.assertFalse(w.attention.sleep_auto)
+        w.sleep_auto_action.trigger(); self.assertTrue(w.attention.sleep_auto)
         w.sleep_auto_action.trigger()
         self.assertFalse(w.attention.sleep_auto)
         self.assertEqual({k for k, a in w.alarm_type_actions.items() if a.isChecked()}, {'alarmSitup', 'alarmOnBed'})
         loaded = self.saved()
         self.assertFalse(loaded.sleep_auto); self.assertEqual(loaded.types, {'alarmSitup', 'alarmOnBed'})
+
+    def test_unchecking_one_type_keeps_master_on_when_others_remain(self):
+        w = self.window; w.sleep_auto_action.trigger()
+        w.alarm_type_actions['alarmLeftBed'].trigger()
+        self.assertTrue(w.sleep_auto_action.isChecked()); self.assertTrue(self.saved().sleep_auto)
+
+    def test_legacy_master_on_without_types_is_normalised_at_window_build(self):
+        w = self.window
+        w.settings.setValue('attention/sleep_auto', True); w.settings.setValue('attention/types', [])
+        from bedside_monitor.app import BedsideWindow
+        built = BedsideWindow(w.controller, w.settings)
+        self.addCleanup(lambda: (setattr(built, 'close_allowed', True), built.close(), built.deleteLater()))
+        self.assertFalse(built.attention.sleep_auto); self.assertFalse(built.sleep_auto_action.isChecked())
+        self.assertTrue(not any(a.isChecked() for a in built.alarm_type_actions.values()))
+        self.assertFalse(self.saved().sleep_auto)
 
     def test_call_auto_is_independent(self):
         w = self.window; w.call_auto_action.trigger()
@@ -356,3 +376,27 @@ class AutoListenTests(unittest.TestCase):
     def test_turning_off_stops_listening(self):
         self.playable(); w = self.window; w.default_audio_action.trigger(); w.default_audio_action.trigger()
         self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+
+    def test_manual_mute_is_per_bed_and_survives_target_handover(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger()
+        w.toggle_listen(7); APP.processEvents()          # 手动静音第一床
+        self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+        w.tiles[7].toggle_video(); APP.processEvents()   # 第一床不可播放，顺延到第二床：新目标照常收听
+        self.assertTrue(w.tiles[8].want_audio)
+        w.tiles[7].toggle_video(); APP.processEvents()   # 第一床恢复，跳回它：仍保持静音
+        self.assertFalse(w.tiles[7].want_audio)
+        self.assertIn(7, w.manually_muted_cids)
+        w.toggle_listen(7); APP.processEvents()          # 再点收听才清除
+        self.assertTrue(w.tiles[7].want_audio); self.assertNotIn(7, w.manually_muted_cids)
+
+    def test_release_then_reclaim_clears_manual_mute(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger()
+        w.toggle_listen(7); APP.processEvents(); self.assertIn(7, w.manually_muted_cids)
+        self.controller._claims([claim(id=8, claim_id=8, bed_id=11)], replace=True); APP.processEvents()
+        self.assertNotIn(7, w.manually_muted_cids)
+        # 同一张床重新认领会是新的认领编号，没有任何静音记录
+        self.controller._claims([claim(id=9, claim_id=9, bed_id=10), claim(id=8, claim_id=8, bed_id=11)], replace=True)
+        APP.processEvents()
+        self.assertEqual(w.manually_muted_cids, set())
+        w.toggle_listen(9); APP.processEvents()
+        self.assertTrue(w.tiles[9].want_audio)

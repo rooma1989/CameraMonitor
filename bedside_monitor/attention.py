@@ -17,6 +17,10 @@ class AttentionPolicy:
             setattr(self, name, str(settings.value('attention/' + name, False)).lower() in ('1', 'true'))
         saved = settings.value('attention/types', None)
         self.types = set(ALARM_TYPES) if saved is None else set(saved if isinstance(saved, list) else [saved]) & set(ALARM_TYPES)
+        if self.sleep_auto and not self.types:
+            # 旧版本允许“总开关开着但一个类型都没选”（开了也不会放大）；现在统一为关闭并保存
+            self.sleep_auto = False
+            settings.setValue('attention/sleep_auto', False)
 
     def save(self, settings):
         for name in ('call_auto', 'sleep_auto', 'default_audio'):

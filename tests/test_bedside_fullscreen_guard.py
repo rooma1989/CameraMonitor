@@ -77,3 +77,12 @@ class FullscreenGuardTests(unittest.TestCase):
         with self.assertLogs('bedside_monitor.app', 'INFO') as logs:
             w.start_fullscreen(); APP.processEvents()
         self.assertTrue(any('进入全屏' in m for m in logs.output))
+
+    def test_reassert_has_min_interval(self):
+        self.start(); w = self.window
+        self.shown.clear()
+        self.push_out(); self.assertEqual(self.shown, ['full'])
+        self.push_out(); self.push_out()                  # 1 秒内再被挤出：不再拉回
+        self.assertEqual(self.shown, ['full']); self.assertFalse(w.isFullScreen())
+        self.clock.now += 1.5
+        w.check_fullscreen(); self.assertEqual(self.shown, ['full', 'full']); self.assertTrue(w.isFullScreen())

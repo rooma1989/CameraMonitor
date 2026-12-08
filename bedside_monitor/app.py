@@ -36,6 +36,7 @@ from .recording import (RecordingSpec, default_directory, cleanup_old, DEFAULT_R
 
 logger = logging.getLogger(__name__)
 LOG_FILE = 'bedside_monitor.log'
+REASSERT_MIN_INTERVAL = 1.0
 
 
 
@@ -548,8 +549,8 @@ class BedsideWindow(QMainWindow):
         self.manual_focus_bed = None
         self.selected_bed = None
         self.audio_policy_key = None
-        self.audio_target_cid = None
-        self.manually_muted_cid = None
+        # 手动静音按床（cid）记住：只在用户对该床点“收听”或该床被释放时清除
+        self.manually_muted_cids = set()
         self.saved_scroll = 0
         self.avatar_cache = AvatarCache(self)
         self.avatar_cache.updated.connect(self.repaint_beds)
@@ -559,6 +560,7 @@ class BedsideWindow(QMainWindow):
         self.session_ending = False
         # 启动自动全屏后的保护期：被系统挤出全屏时悄悄拉回去（见 camera_monitor/fullscreen_guard.py）
         self.fullscreen_guard = FullscreenGuard()
+        self.last_reassert = None
         self.lock = ScreenLock(settings)
         self.setWindowTitle('床位监护 · 护理工作站')
         self.resize(1440, 900)
@@ -1196,6 +1198,7 @@ class BedsideWindow(QMainWindow):
         for cid in list(self.tiles):
             if cid not in claims:
                 tile = self.tiles.pop(cid)
+                self.manually_muted_cids.discard(cid)
                 self.grid.removeWidget(tile)
                 self.retired_tiles.append(tile)
                 tile.destroyed.connect(lambda _obj=None, item=tile: self.forget_retired(item))
@@ -1229,8 +1232,10 @@ class BedsideWindow(QMainWindow):
         if self.attention.default_audio:
             if self.focus_bed is None:
                 self.selected_bed = int(target.claim['bed_id'])
-            self.audio_target_cid = target.cid
-            self.manually_muted_cid = None if enabled else target.cid
+            if enabled:
+                self.manually_muted_cids.discard(target.cid)
+            else:
+                self.manually_muted_cids.add(target.cid)
             self.audio_policy_key = self.audio_target_key()
 
     def recording_target(self):
@@ -1367,8 +1372,11 @@ class BedsideWindow(QMainWindow):
             self.attention.types.add(key)
         else:
             self.attention.types.discard(key)
-        # 勾上任一类型就打开总开关；类型全取消就关掉总开关（取消总开关则不动类型勾选）
-        self.attention.sleep_auto = bool(self.attention.types)
+        # 勾上某类型就打开总开关；取消某类型只有在类型全空时才关总开关，否则总开关不动
+        if checked:
+            self.attention.sleep_auto = True
+        elif not self.attention.types:
+            self.attention.sleep_auto = False
         self.attention.save(self.settings)
         self.sync_attention_actions()
         self.update_attention()
@@ -1410,9 +1418,6 @@ class BedsideWindow(QMainWindow):
         if not self.attention.default_audio or self.quitting or self.session_ending:
             return
         key = self.audio_target_key()
-        if key[0] != self.audio_target_cid:
-            self.audio_target_cid = key[0]
-            self.manually_muted_cid = None
         if key == self.audio_policy_key:
             return
         self.audio_policy_key = key
@@ -1421,7 +1426,7 @@ class BedsideWindow(QMainWindow):
             if tile.cid != key[0]:
                 tile.set_listening(False)
         if key[0] in self.tiles:
-            self.tiles[key[0]].set_listening(key[0] != self.manually_muted_cid)
+            self.tiles[key[0]].set_listening(key[0] not in self.manually_muted_cids)
 
     def update_attention(self):
         owned = {int(t.claim['bed_id']) for t in self.tiles.values()}
@@ -1622,6 +1627,7 @@ class BedsideWindow(QMainWindow):
             return
         logger.info('启动自动全屏（保护期 %d 秒）', FULLSCREEN_GUARD_SECONDS)
         self.fullscreen_guard.arm()
+        self.last_reassert = None
         self.showFullScreen()
         self.raise_()
         self.activateWindow()
@@ -1633,6 +1639,11 @@ class BedsideWindow(QMainWindow):
             return
         if self.isFullScreen():
             return
+        # 1 秒内最多拉回一次，避免和系统反复抢窗口；后面的主动检查（1/3/10 秒）会补上
+        now = self.fullscreen_guard.clock()
+        if self.last_reassert is not None and now - self.last_reassert < REASSERT_MIN_INTERVAL:
+            return
+        self.last_reassert = now
         logger.info('保护期内被系统退出全屏，重新全屏，不弹密码')
         self.showFullScreen()
         self.raise_()
