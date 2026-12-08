@@ -1176,8 +1176,19 @@ class _UpdateHost:
         return ''
 
     def quit_for_update(self):
-        # 已确认不在全屏/傻瓜模式，closeEvent 不会弹密码；其余清理（云端通道、线程、播放器）照常走
+        # 已确认不在全屏/傻瓜模式，closeEvent 不会弹密码；其余清理（云端通道、线程、播放器）照常走。
+        # 独立的播放器等顶层窗口也要关，否则 closeEvent 里的重试会一直等它们
+        for top in QApplication.topLevelWidgets():
+            if top is not self.w and top.isVisible():
+                top.close()
         self.w.close()
+
+    def quit_started(self):
+        # closeEvent 过了密码关口、开始停云端通道等清理之后，就不能再回头了
+        return bool(self.w.closing)
+
+    def resume_after_abort(self):
+        pass
 
 def allow_session_quit(app,window):
     # 关机、注销时系统要求所有程序退出；傻瓜模式平时拦着关闭，这时必须放行。
@@ -1211,7 +1222,8 @@ def log_startup(argv):
 def main():
     # 更新后重新打开时先等旧进程退出、清理 .old-update；放在最早，免得两个实例同时跑
     from . import updater
-    sys.argv[1:]=updater.startup_housekeeping(sys.argv[1:],updater.CAMERA_MONITOR)
+    # Camera Monitor 没有单实例锁：暂存目录只在带更新参数时清，免得删掉另一个实例正在下载的文件
+    sys.argv[1:]=updater.startup_housekeeping(sys.argv[1:],updater.CAMERA_MONITOR)[0]
     app = QApplication(sys.argv)
     app.setApplicationName('Camera Monitor')
     # 要在设好程序名之后取目录，否则会落到没有程序名的公共目录里。

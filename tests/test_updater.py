@@ -490,10 +490,12 @@ def test_relaunch_calls_popen_with_current_pid():
 
 def test_extract_wait_pid_keeps_other_args():
     assert u.extract_wait_pid(['--server', 'x', '--after-update-wait-pid', '12', '--fullscreen']) == \
-        (12, ['--server', 'x', '--fullscreen'])
-    assert u.extract_wait_pid(['--after-update-wait-pid=9', '--autostart']) == (9, ['--autostart'])
-    assert u.extract_wait_pid(['--autostart']) == (None, ['--autostart'])
-    assert u.extract_wait_pid(['--after-update-wait-pid']) == (None, [])
+        ([12], ['--server', 'x', '--fullscreen'])
+    assert u.extract_wait_pid(['--after-update-wait-pid=9', '--autostart']) == ([9], ['--autostart'])
+    assert u.extract_wait_pid(['--autostart']) == ([], ['--autostart'])
+    assert u.extract_wait_pid(['--after-update-wait-pid']) == ([], [])
+    # 可重复：自己的 pid + Windows bootloader 父进程的 pid
+    assert u.extract_wait_pid(['--after-update-wait-pid', '1', '--after-update-wait-pid', '2']) == ([1, 2], [])
 
 
 def test_wait_for_pid_exit_polls_until_gone_and_times_out():
@@ -514,14 +516,16 @@ def test_wait_for_pid_exit_polls_until_gone_and_times_out():
     assert u.wait_for_pid_exit(None) is True
 
 
-def test_cleanup_leftovers_windows_and_mac(tmp_path):
+def test_cleanup_old_always_but_staging_only_when_asked(tmp_path):
     exe = tmp_path / 'B.exe'
     exe.write_bytes(b'n')
     (tmp_path / 'B.exe.old-update').write_bytes(b'o')
     (tmp_path / '.bedside-monitor-update').mkdir()
-    u.cleanup_leftovers('win32', str(exe), BED)
-    assert not (tmp_path / 'B.exe.old-update').exists() and not (tmp_path / '.bedside-monitor-update').exists()
-    assert exe.exists()
+    u.cleanup_leftovers('win32', str(exe), BED)             # 没有锁保护：不能动暂存目录
+    assert not (tmp_path / 'B.exe.old-update').exists() and (tmp_path / '.bedside-monitor-update').exists()
+    u.cleanup_leftovers('win32', str(exe), BED, staging=True)
+    assert not (tmp_path / '.bedside-monitor-update').exists() and exe.exists()
+    u.cleanup_staging('win32', str(exe), BED)               # 没有也不报错
 
     app = make_app(tmp_path / 'Bedside Monitor.app')
     old = make_app(tmp_path / 'Bedside Monitor.app.old-update')
@@ -533,39 +537,132 @@ def test_cleanup_failure_is_ignored(tmp_path, monkeypatch):
     exe = tmp_path / 'B.exe'
     (tmp_path / 'B.exe.old-update').write_bytes(b'o')
     monkeypatch.setattr(u, '_clear', lambda p: (_ for _ in ()).throw(PermissionError('locked')))
-    u.cleanup_leftovers('win32', str(exe), BED)  # 不抛
+    assert u.cleanup_old('win32', str(exe)) is False  # 不抛，报告没清干净
+
+
+def test_keep_cleaning_retries_until_gone():
+    results = iter([False, False, True])
+    sleeps = []
+    u.keep_cleaning_old('win32', 'x', tries=12, interval=5, sleep=sleeps.append,
+                        cleanup=lambda p, e: next(results), background=False)
+    assert sleeps == [5, 5]
+    sleeps.clear()
+    u.keep_cleaning_old('win32', 'x', tries=4, interval=5, sleep=sleeps.append,
+                        cleanup=lambda p, e: False, background=False)
+    assert len(sleeps) == 4  # 最多试 tries 次，约一分钟
 
 
 def test_startup_housekeeping_waits_then_cleans_and_strips_flag():
     order = []
-    rest = u.startup_housekeeping(['--fullscreen', '--after-update-wait-pid', '99'], BED, platform='win32',
-                                  executable='C:/B.exe', frozen=True,
-                                  wait=lambda pid: order.append(('wait', pid)) or True,
-                                  cleanup=lambda *a: order.append(('cleanup',)))
-    assert rest == ['--fullscreen'] and order == [('wait', 99), ('cleanup',)]
+    rest, pids = u.startup_housekeeping(
+        ['--fullscreen', '--after-update-wait-pid', '99', '--after-update-wait-pid', '98'], BED,
+        platform='win32', executable='C:/B.exe', frozen=True,
+        wait=lambda p: order.append(('wait', tuple(p))) or True,
+        cleanup=lambda *a, **k: order.append(('cleanup', k.get('staging'))),
+        keep_cleaning=lambda *a: order.append(('keep',)))
+    assert rest == ['--fullscreen'] and pids == [99, 98]
+    assert order == [('wait', (99, 98)), ('cleanup', True), ('keep',)]
 
 
-def test_startup_housekeeping_without_flag_or_frozen_does_nothing():
+def test_startup_housekeeping_without_flag_cleans_old_only_not_staging():
     order = []
-    rest = u.startup_housekeeping(['--autostart'], BED, frozen=False,
-                                  wait=lambda pid: order.append('wait'), cleanup=lambda *a: order.append('c'))
+    rest, pids = u.startup_housekeeping(
+        ['--autostart'], BED, frozen=True, wait=lambda p: order.append('wait'),
+        cleanup=lambda *a, **k: order.append(('cleanup', k.get('staging'))),
+        keep_cleaning=lambda *a: order.append('keep'))
+    assert rest == ['--autostart'] and pids == [] and order == [('cleanup', False)]
+
+
+def test_startup_housekeeping_not_frozen_does_nothing():
+    order = []
+    rest, pids = u.startup_housekeeping(['--autostart'], BED, frozen=False, wait=lambda p: order.append('w'),
+                                        cleanup=lambda *a, **k: order.append('c'))
     assert rest == ['--autostart'] and order == []
 
 
 def test_startup_housekeeping_continues_after_wait_timeout():
-    rest = u.startup_housekeeping(['--after-update-wait-pid', '1'], BED, frozen=False, wait=lambda pid: False)
-    assert rest == []
+    rest, pids = u.startup_housekeeping(['--after-update-wait-pid', '1'], BED, frozen=False, wait=lambda p: False)
+    assert rest == [] and pids == [1]
 
 
-def test_bedside_main_accepts_update_flag(monkeypatch):
-    """带 --after-update-wait-pid 时 argparse 不能报「未知参数」。"""
+def test_wait_for_multiple_pids_shares_one_deadline():
+    now = [0.0]
+    ok = u.wait_for_pid_exit([5, 6], timeout=30, is_alive=lambda p: True,
+                             sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert ok is False and now[0] <= 31
+
+
+def test_pid_alive_treats_access_denied_as_alive(monkeypatch):
+    import psutil
+    monkeypatch.setattr(psutil, 'pid_exists', lambda pid: True)
+
+    class P:
+        def __init__(self, pid):
+            raise psutil.AccessDenied(pid)
+
+    monkeypatch.setattr(psutil, 'Process', P)
+    assert u._pid_alive(4321) is True
+
+    class Gone:
+        def __init__(self, pid):
+            raise psutil.NoSuchProcess(pid)
+
+    monkeypatch.setattr(psutil, 'Process', Gone)
+    assert u._pid_alive(4321) is False
+
+
+def test_pid_alive_unexpected_error_means_alive(monkeypatch):
+    import psutil
+    monkeypatch.setattr(psutil, 'pid_exists', lambda pid: (_ for _ in ()).throw(OSError('boom')))
+    assert u._pid_alive(1) is True
+
+
+def test_acquire_lock_after_update_retries_while_old_pid_alive():
+    now = [0.0]
+    tries = []
+
+    def try_lock():
+        tries.append(1)
+        return 'LOCK' if len(tries) == 50 else None   # 老进程第 50 秒才放锁（超过单次 30 秒等待）
+
+    lock = u.acquire_lock_after_update(try_lock, [7], total=180, is_alive=lambda p: True,
+                                       sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    assert lock == 'LOCK' and now[0] >= 49
+
+
+def test_acquire_lock_gives_up_after_total_or_when_old_pids_gone():
+    now = [0.0]
+    assert u.acquire_lock_after_update(lambda: None, [7], total=180, is_alive=lambda p: True,
+                                       sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                       clock=lambda: now[0]) is None
+    assert 179 <= now[0] <= 182
+    now[0] = 0.0
+    assert u.acquire_lock_after_update(lambda: None, [7], total=180, is_alive=lambda p: False,
+                                       sleep=lambda s: now.__setitem__(0, now[0] + s),
+                                       clock=lambda: now[0]) is None
+    assert now[0] < 10   # 真有别的实例：不白等 3 分钟
+
+
+def test_bedside_main_accepts_update_flag_and_retries_lock(monkeypatch):
+    """带 --after-update-wait-pid 时 argparse 不报错；锁一直被占才放弃，且不弹「已运行」前先重试。"""
     import bedside_monitor.app as bedside
     monkeypatch.setattr(bedside, 'QApplication', SimpleNamespace(instance=lambda: object()))
     monkeypatch.setattr(bedside, 'QCoreApplication', SimpleNamespace(
         setOrganizationName=lambda n: None, setApplicationName=lambda n: None))
     monkeypatch.setattr(bedside, 'instance_lock', lambda: None)
+    retried = []
+    from camera_monitor import updater
+    monkeypatch.setattr(updater, 'acquire_lock_after_update', lambda f, pids: retried.append(pids))
     monkeypatch.setattr(bedside.QMessageBox, 'information', lambda *a, **k: None)
-    assert bedside.main(['--after-update-wait-pid', '999999', '--autostart']) == 0
+    assert bedside.main(['--after-update-wait-pid', '999999', '--after-update-wait-pid', '5', '--autostart']) == 0
+    assert retried == [[999999, 5]]
+
+
+def test_bedside_finish_close_has_no_lazy_history_import():
+    import inspect
+    import bedside_monitor.app as bedside
+    src = inspect.getsource(bedside.BedsideWindow.finish_close)
+    assert 'import' not in src and hasattr(bedside, 'stop_retired')
 
 
 # ---------- 稍后 / 跳过此版本 ----------
@@ -698,56 +795,329 @@ def test_update_from_temporary_location_opens_download_page(qapp, tmp_path, monk
     ctl._close_dialog()
 
 
-def test_prepared_swaps_and_quits_through_host_then_relaunches_on_exit(qapp, tmp_path, monkeypatch):
+def staged(tmp_path, host=None, **kw):
     exe = tmp_path / 'BedsideMonitor.exe'
     exe.write_bytes(b'OLD')
     new = tmp_path / '.st' / 'BedsideMonitor.exe'
     new.parent.mkdir()
     new.write_bytes(b'NEW')
-    host = Host()
-    ctl = controller(qapp, tmp_path, host=host, executable=str(exe))
+    ctl = controller(None if False else kw.pop('qapp'), tmp_path, host=host, executable=str(exe), **kw)
     ctl.plan = u.InstallTarget(exe, new.parent, 'BedsideMonitor.exe')
     ctl._on_checked((info(), True), '', True)
+    return ctl, exe, new
+
+
+def test_prepared_does_not_touch_program_files_before_exit(qapp, tmp_path, monkeypatch):
+    """退出前不换文件：PyInstaller 延迟导入会按原路径读 exe / .app 里的模块。"""
+    host = Host()
+    ctl, exe, new = staged(tmp_path, host, qapp=qapp)
+    ctl._on_prepared(str(new), '', False)
+    assert exe.read_bytes() == b'OLD' and new.exists() and host.quits == 1 and ctl.dialog is None
+    assert not (tmp_path / 'BedsideMonitor.exe.old-update').exists()
+    done = []
+    monkeypatch.setattr(u, 'finish_update', lambda *a, **k: done.append(a) or (True, ''))
+    ctl._finish()                              # aboutToQuit：这时才换文件并拉起
+    assert len(done) == 1 and done[0][1] == exe and done[0][2] == new
+    ctl._finish()
+    assert len(done) == 1
+    ctl.quit_timer.stop()
+
+
+def test_finish_update_success_swaps_then_launches_new(tmp_path):
+    exe = tmp_path / 'B.exe'
+    exe.write_bytes(b'OLD')
+    new = tmp_path / 'n.exe'
+    new.write_bytes(b'NEW')
     launched = []
-    monkeypatch.setattr(u, 'relaunch', lambda platform, target, pid=None, popen=None: launched.append((platform, target)))
-    ctl._on_prepared(str(new), '')
-    assert exe.read_bytes() == b'NEW' and host.quits == 1 and ctl.dialog is None
-    assert launched == []                       # 还没退出，不抢先拉起新进程
-    ctl._launch_new()                           # aboutToQuit
-    assert launched == [('win32', exe)]
-    ctl._launch_new()
-    assert len(launched) == 1
+    ok, err = u.finish_update('win32', exe, new, popen=lambda cmd, **kw: launched.append((cmd, exe.read_bytes())))
+    assert ok and not err and launched[0][1] == b'NEW'          # 先换文件，再拉起
+    assert launched[0][0][0] == str(exe) and '--after-update-wait-pid' in launched[0][0]
 
 
-def test_prepared_swap_failure_keeps_old_and_does_not_quit(qapp, tmp_path, monkeypatch):
-    exe = tmp_path / 'BedsideMonitor.exe'
+def test_finish_update_swap_failure_relaunches_original(tmp_path):
+    exe = tmp_path / 'B.exe'
     exe.write_bytes(b'OLD')
-    new = tmp_path / '.st' / 'BedsideMonitor.exe'
-    new.parent.mkdir()
+    new = tmp_path / 'n.exe'
     new.write_bytes(b'NEW')
-    host = Host()
-    ctl = controller(qapp, tmp_path, host=host, executable=str(exe))
-    ctl.plan = u.InstallTarget(exe, new.parent, 'BedsideMonitor.exe')
-    ctl._on_checked((info(), True), '', True)
-    monkeypatch.setattr(u, 'swap_in', lambda *a, **k: (_ for _ in ()).throw(u.UpdateError('更新失败，已恢复为原来的版本。')))
-    ctl._on_prepared(str(new), '')
-    assert exe.read_bytes() == b'OLD' and host.quits == 0 and ctl.dialog is not None
+    launched = []
+
+    def deny(src, dst):
+        raise PermissionError('locked')
+
+    ok, err = u.finish_update('win32', exe, new, popen=lambda cmd, **kw: launched.append(exe.read_bytes()),
+                              replace=deny)
+    assert not ok and err and launched == [b'OLD'] and exe.read_bytes() == b'OLD'
+
+
+def test_finish_update_launch_failure_rolls_back_and_relaunches_original(tmp_path):
+    exe = tmp_path / 'B.exe'
+    exe.write_bytes(b'OLD')
+    new = tmp_path / 'n.exe'
+    new.write_bytes(b'NEW')
+    calls = []
+
+    def popen(cmd, **kw):
+        calls.append(exe.read_bytes())
+        if len(calls) == 1:
+            raise OSError('bad image')       # 新 exe 起不来
+        return None
+
+    ok, err = u.finish_update('win32', exe, new, popen=popen)
+    assert not ok and calls == [b'NEW', b'OLD'] and exe.read_bytes() == b'OLD'
+    assert not (tmp_path / 'B.exe.old-update').exists() and not (tmp_path / 'B.exe.failed-update').exists()
+
+
+def test_finish_update_mac_uses_open_for_both(tmp_path):
+    target = make_app(tmp_path / 'Bedside Monitor.app', marker=b'OLD')
+    new = make_app(tmp_path / 'N.app', marker=b'NEW')
+    cmds = []
+    ok, _ = u.finish_update('darwin', target, new, popen=lambda cmd, **kw: cmds.append(cmd))
+    assert ok and cmds[0][:3] == ['/usr/bin/open', '-n', str(target)]
+
+
+def test_swap_retries_on_sharing_violation(tmp_path):
+    target = tmp_path / 'B.exe'
+    target.write_bytes(b'OLD')
+    new = tmp_path / 'n.exe'
+    new.write_bytes(b'NEW')
+    n = {'fail': 3}
+    sleeps = []
+
+    def flaky(src, dst):
+        if n['fail'] > 0:
+            n['fail'] -= 1
+            raise PermissionError('sharing violation')   # 杀毒软件占着
+        os.replace(src, dst)
+
+    u.swap_in(new, target, replace=flaky, retries=10, sleep=sleeps.append)
+    assert target.read_bytes() == b'NEW' and len(sleeps) == 3
+    # 一直占着：重试用尽后失败，并给出「打开下载页」
+    n['fail'] = 99
+    target2 = tmp_path / 'C.exe'
+    target2.write_bytes(b'OLD')
+    with pytest.raises(u.UpdateError) as err:
+        u.swap_in(new, target2, replace=flaky, retries=3, sleep=lambda s: None)
+    assert err.value.offer_download and target2.read_bytes() == b'OLD'
+
+
+def test_failed_finish_is_recorded_and_reported_next_start(qapp, tmp_path, monkeypatch):
+    ctl, exe, new = staged(tmp_path, qapp=qapp)
+    ctl.relaunch_pending = True
+    monkeypatch.setattr(u, 'finish_update', lambda *a, **k: (False, '无法替换当前程序，可能被安全软件占用。'))
+    ctl._finish()
+    asked = []
+    ctl.ask_open_page = lambda title, text: asked.append(text) or True
+    opened = []
+    ctl.open_download_page = lambda url=None: opened.append(url)
+    ctl.report_last_failure()
+    assert '安全软件' in asked[0] and opened == ['https://tj.example.cn/downloads']
+    ctl.report_last_failure()               # 只报告一次
+    assert len(asked) == 1
     ctl._close_dialog()
 
 
-def test_fullscreen_entered_during_download_blocks_install(qapp, tmp_path):
-    exe = tmp_path / 'BedsideMonitor.exe'
-    exe.write_bytes(b'OLD')
-    new = tmp_path / '.st' / 'BedsideMonitor.exe'
-    new.parent.mkdir()
-    new.write_bytes(b'NEW')
+def test_swap_not_attempted_if_blocked_again_before_exit(qapp, tmp_path):
     host = Host()
-    ctl = controller(qapp, tmp_path, host=host, executable=str(exe))
-    ctl.plan = u.InstallTarget(exe, new.parent, 'BedsideMonitor.exe')
-    ctl._on_checked((info(), True), '', True)
+    ctl, exe, new = staged(tmp_path, host, qapp=qapp)
     host.blocked = '现在是全屏状态'
-    ctl._on_prepared(str(new), '')
-    assert exe.read_bytes() == b'OLD' and host.quits == 0 and not new.parent.exists()
+    ctl._on_prepared(str(new), '', False)
+    assert host.quits == 0 and exe.read_bytes() == b'OLD' and not new.parent.exists()
+    ctl._close_dialog()
+
+
+# ---------- 取消 ----------
+
+def test_cancel_during_unpack_discards_result_and_staging(qapp, tmp_path):
+    host = Host()
+    ctl, exe, new = staged(tmp_path, host, qapp=qapp)
+    ctl.preparing = True
+    ctl.cancel_event = threading.Event()
+    ctl.dialog.show_downloading()
+    ctl.dialog.cancel_clicked.emit()                 # 解压/校验期间点取消：界面立即收起
+    assert ctl.dialog is None and ctl.cancel_event.is_set() and ctl.policy.postponed
+    ctl._on_prepared(str(new), '', False)            # 后台线程随后「成功」返回：照样放弃
+    assert host.quits == 0 and not new.parent.exists() and exe.read_bytes() == b'OLD'
+    assert not ctl.preparing and not ctl.relaunch_pending
+
+
+def test_prepare_checks_cancel_between_stages(tmp_path):
+    cur = make_app(tmp_path / 'apps' / 'Bedside Monitor.app')
+    plan = u.InstallTarget(cur, cur.parent / '.st', 'Bedside Monitor.app')
+    z = tmp_path / 'z.zip'
+    make_zip(z, {'Bedside Monitor.app/x': b'1'})
+    body = z.read_bytes()
+    asset = u.Asset('z.zip', 'https://tj.example.cn/z.zip', hashlib.sha256(body).hexdigest(), len(body))
+    cancel = threading.Event()
+
+    def runner(cmd, **kw):
+        if cmd[0].endswith('ditto'):
+            make_app(Path(cmd[-1]) / 'Bedside Monitor.app')
+            cancel.set()                              # 解压过程中用户点了取消
+            return SimpleNamespace(returncode=0)
+        raise AssertionError('取消后不该再跑 codesign')
+
+    with pytest.raises(u.UpdateCancelled):
+        u.prepare_update(asset, plan, 'darwin', FakeSession(FakeResponse(body, url=asset.url)),
+                         cancel=cancel, runner=runner)
+    assert not plan.staging.exists()
+
+
+# ---------- 对话框与版本一致 ----------
+
+def test_later_check_does_not_replace_info_while_dialog_open(qapp, tmp_path):
+    ctl = controller(qapp, tmp_path)
+    ctl._on_checked((info('0.1.7'), True), '', False)
+    ctl._on_checked((info('0.1.8'), True), '', True)
+    assert ctl.info.version == '0.1.7' and ctl.info.asset.url.endswith('B.zip')
+    from PySide6.QtWidgets import QLabel
+    assert any('v0.1.7' in label.text() for label in ctl.dialog.findChildren(QLabel))
+    ctl._close_dialog()
+
+
+# ---------- 退出超时 ----------
+
+class QuitHost(Host):
+    def __init__(self, started):
+        super().__init__()
+        self.started, self.resumed = started, 0
+
+    def quit_started(self):
+        return self.started
+
+    def resume_after_abort(self):
+        self.resumed += 1
+
+
+def test_quit_timeout_before_cleanup_aborts_update_and_keeps_files(qapp, tmp_path):
+    host = QuitHost(started=False)
+    ctl, exe, new = staged(tmp_path, host, qapp=qapp)
+    ctl._on_prepared(str(new), '', False)
+    ctl._quit_timed_out()
+    assert host.resumed == 1 and not ctl.relaunch_pending and exe.read_bytes() == b'OLD'
+    assert '更新未完成' in ctl.messages[-1][1] and not new.parent.exists()
+    ctl._finish()                                   # 已放弃：之后即使退出也不再换文件
+    assert exe.read_bytes() == b'OLD'
+
+
+def test_quit_timeout_after_cleanup_started_forces_quit_and_still_relaunches(qapp, tmp_path, monkeypatch):
+    host = QuitHost(started=True)
+    ctl, exe, new = staged(tmp_path, host, qapp=qapp)
+    ctl._on_prepared(str(new), '', False)
+    quits = []
+    app = QApplication.instance()
+    monkeypatch.setattr(app, 'quit', lambda: quits.append(1))
+    ctl._quit_timed_out()
+    assert quits == [1] and ctl.relaunch_pending and host.resumed == 0   # 不放弃，继续退出并拉起
+    ctl.quit_timer.stop()
+
+
+# ---------- 宿主适配 ----------
+
+def test_hosts_close_every_toplevel_and_report_quit_state():
+    import bedside_monitor.app as bedside
+    import camera_monitor.app as camera
+    for module in (bedside, camera):
+        src = __import__('inspect').getsource(module._UpdateHost.quit_for_update)
+        assert 'topLevelWidgets' in src
+    w = SimpleNamespace(quitting=True, closing=True)
+    assert bedside._UpdateHost(w).quit_started() and camera._UpdateHost(w).quit_started()
+    w = SimpleNamespace(quitting=False, closing=False)
+    assert not bedside._UpdateHost(w).quit_started() and not camera._UpdateHost(w).quit_started()
+
+
+# ---------- 重启命令里的父进程 ----------
+
+def test_relaunch_waits_for_bootloader_parent_on_frozen_windows():
+    assert u.wait_pids_for_relaunch('win32', pid=10, ppid=20, frozen=True) == [10, 20]
+    assert u.wait_pids_for_relaunch('win32', pid=10, ppid=20, frozen=False) == [10]
+    assert u.wait_pids_for_relaunch('darwin', pid=10, ppid=20, frozen=True) == [10]
+    cmd, _ = u.relaunch_command('win32', r'C:\B.exe', [10, 20])
+    assert cmd == [r'C:\B.exe', '--after-update-wait-pid', '10', '--after-update-wait-pid', '20']
+
+
+# ---------- 符号链接 ----------
+
+def zip_with_link(path, link_name, target):
+    with zipfile.ZipFile(path, 'w') as zf:
+        info = zipfile.ZipInfo(link_name)
+        info.external_attr = (0o120755 << 16)
+        zf.writestr(info, target)
+        zf.writestr('ok.txt', 'x')
+    return path
+
+
+@pytest.mark.parametrize('link,target', [
+    ('A.app/Contents/Frameworks/x', '/etc/passwd'),
+    ('A.app/Contents/Frameworks/x', '../../../../outside'),
+    ('A.app/x', '../../outside'),
+    ('x', '..'),
+])
+def test_symlink_escaping_archive_rejected(tmp_path, link, target):
+    z = zip_with_link(tmp_path / 'l.zip', link, target)
+    with zipfile.ZipFile(z) as zf, pytest.raises(u.UpdateError):
+        u.check_zip(zf)
+
+
+def test_symlink_inside_archive_allowed(tmp_path):
+    z = zip_with_link(tmp_path / 'l.zip', 'A.app/Contents/Frameworks/Current', 'A')
+    with zipfile.ZipFile(z) as zf:
+        u.check_zip(zf)
+    z = zip_with_link(tmp_path / 'l2.zip', 'A.app/Contents/Frameworks/Y/Current', '../../Resources')
+    with zipfile.ZipFile(z) as zf:
+        u.check_zip(zf)
+
+
+# ---------- 可写性与 OSError ----------
+
+def test_plan_install_probes_real_write_not_os_access(tmp_path, monkeypatch):
+    exe = tmp_path / 'apps' / 'BedsideMonitor.exe'
+    exe.parent.mkdir()
+    exe.write_bytes(b'x')
+    monkeypatch.setattr(os, 'access', lambda *a, **k: True)   # Windows 上 os.access 总说可写
+    real = u.tempfile.NamedTemporaryFile
+
+    def deny(*a, **k):
+        raise PermissionError('ACL')
+
+    monkeypatch.setattr(u.tempfile, 'NamedTemporaryFile', deny)
+    with pytest.raises(u.UpdateError) as err:
+        u.plan_install(BED, 'win32', str(exe), temp_dir=str(tmp_path / 'e'))
+    assert err.value.offer_download
+    monkeypatch.setattr(u.tempfile, 'NamedTemporaryFile', real)
+    assert not list(exe.parent.glob('.update-probe-*'))
+    u.plan_install(BED, 'win32', str(exe), temp_dir=str(tmp_path / 'e'))
+    assert not list(exe.parent.glob('.update-probe-*'))
+
+
+def test_prepare_update_wraps_oserror_in_chinese_updateerror(tmp_path, monkeypatch):
+    exe = tmp_path / 'BedsideMonitor.exe'
+    plan = u.InstallTarget(exe, tmp_path / '.st', 'BedsideMonitor.exe')
+    asset = u.Asset('z.zip', 'https://tj.example.cn/z.zip', '0' * 64, 3)
+
+    def boom(*a, **k):
+        raise PermissionError(13, 'denied')
+
+    monkeypatch.setattr(u, 'download_file', boom)
+    with pytest.raises(u.UpdateError) as err:
+        u.prepare_update(asset, plan, 'win32')
+    assert err.value.offer_download and '权限' in str(err.value) and not plan.staging.exists()
+
+    def full(*a, **k):
+        raise OSError(28, 'No space left')
+
+    monkeypatch.setattr(u, 'download_file', full)
+    with pytest.raises(u.UpdateError) as err:
+        u.prepare_update(asset, plan, 'win32')
+    assert '磁盘空间' in str(err.value) and not err.value.offer_download
+
+
+def test_failure_dialog_offers_download_page_button(qapp, tmp_path):
+    ctl = controller(qapp, tmp_path)
+    ctl._on_checked((info(), True), '', True)
+    ctl.dialog.show_failure('没有权限', True)
+    assert not ctl.dialog.page_button.isHidden()
+    ctl.dialog.show_failure('网络不通', False)
+    assert ctl.dialog.page_button.isHidden()
     ctl._close_dialog()
 
 

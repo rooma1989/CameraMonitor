@@ -41,7 +41,7 @@ Windows 激活虚拟环境后使用 `python -m bedside_monitor.app`，或运行 
 - 仅打包后的程序启用；源码运行时“检查更新”只提示“源码运行不支持自动更新”。启动约 20 秒后检查一次，之后每 12 小时一次；设置菜单里的“检查更新”可手动检查，手动检查无论结果都有提示（已是最新 / 失败原因 / 发现新版）。
 - 发现新版会弹出非模态对话框，显示版本、说明和“立即更新 / 稍后 / 跳过此版本”。“稍后”只在本次运行内不再提示同一版本；“跳过此版本”记在本机设置 `update/skipped_version`（两款软件各记各的），更新的版本仍会提示。
 - 版本信息取自服务器 `https://<服务器主机>/downloads/updates/bedside-monitor`（主机取自床位监护接口地址）。安装包地址必须是 HTTPS 且与该主机相同，下载后必须通过 sha256 校验，否则删除并报错；解压防 zip-slip，包大小上限 1GB。
-- 点“立即更新”后下载安装包到程序所在目录下的 `.bedside-monitor-update` 暂存目录（可取消），然后：Windows 把运行中的 `BedsideMonitor.exe` 改名为 `BedsideMonitor.exe.old-update` 并换上新 exe；macOS 用 `ditto` 解压，核对 `codesign --verify --deep --strict` 与 Bundle Identifier 后，把 `Bedside Monitor.app` 换成新版。任何一步失败都会回滚到原程序。
+- 点“立即更新”后下载安装包到程序所在目录下的 `.bedside-monitor-update` 暂存目录（下载、解压、校验各阶段都可取消），备好后先走软件正常退出流程，**退出完成（aboutToQuit）时才换文件并拉起新程序**——退出前不动程序文件，因为打包程序的延迟导入会按原路径读取其中的模块。换文件：Windows 把运行中的 `BedsideMonitor.exe` 改名为 `BedsideMonitor.exe.old-update` 并换上新 exe；macOS 用 `ditto` 解压，核对 `codesign --verify --deep --strict` 与 Bundle Identifier 后，把 `Bedside Monitor.app` 换成新版。任何一步失败都会回滚到原程序。
 - 替换后走软件正常退出流程（先释放认领、停掉画面），退出完成时再拉起新程序，约十几秒后自动重新打开并认回床位。新进程带 `--after-update-wait-pid <旧进程号>`，最早阶段先等旧进程退出（最长 30 秒）再继续启动，并清理残留的 `.old-update`（删不掉下次再试）。
 - 全屏状态下退出需要全屏密码，更新不绕过它：全屏时点“立即更新”会提示先退出全屏。程序在压缩包、下载挂载盘等临时位置运行，或所在目录不可写时不替换，改为打开下载页让用户手动安装。
 

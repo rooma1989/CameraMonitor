@@ -25,6 +25,7 @@ from .design import colors, stylesheet, icon
 from .widgets import AlarmCard, AlarmList
 from .residents import AvatarCache, BedListDelegate, resident_summary, identity_line, occupied_text, resident_name
 from .attention import AttentionPolicy, ALARM_TYPES
+from .history import stop_retired
 from .recording import (RecordingSpec, default_directory, cleanup_old, DEFAULT_RETENTION_DAYS, DiskGuard,
                         SPACE_TEXT, MIN_FREE_BYTES)
 
@@ -1620,7 +1621,7 @@ class BedsideWindow(QMainWindow):
             except RuntimeError:
                 pass
         self.close_timer.stop()
-        from .history import stop_retired
+        # history 在模块顶部导入：更新时退出清理里不能有首次导入（见 camera_monitor/updater.py）
         stop_retired()
         self.close_allowed = True
         self.close()
@@ -1649,7 +1650,17 @@ class _UpdateHost:
 
     def quit_for_update(self):
         # 走 closeEvent -> begin_quit：先释放认领、停掉画面，等 shutdown_complete 才真正退出
+        for top in QApplication.topLevelWidgets():
+            if top is not self.w and top.isVisible():
+                top.close()
         self.w.close()
+
+    def quit_started(self):
+        # begin_quit 之后画面已停、认领在释放，不能再放弃更新
+        return bool(self.w.quitting)
+
+    def resume_after_abort(self):
+        pass
 
 
 class QuitGuard(QObject):
@@ -1691,12 +1702,18 @@ def main(argv=None):
     parser.add_argument('--fullscreen', action='store_true')
     # 更新后重新打开：先等旧进程退出（它在释放床位），再往下走，避免两个实例同时认领床位
     from camera_monitor import updater
-    argv = updater.startup_housekeeping(sys.argv[1:] if argv is None else argv, updater.BEDSIDE_MONITOR)
+    argv, wait_pids = updater.startup_housekeeping(sys.argv[1:] if argv is None else argv, updater.BEDSIDE_MONITOR)
     args = parser.parse_args(argv)
     app = QApplication.instance() or QApplication(sys.argv[:1])
     QCoreApplication.setOrganizationName('BedsideMonitor')
     QCoreApplication.setApplicationName('BedsideMonitor')
     lock = instance_lock()
+    if lock is None and wait_pids:
+        # 更新后启动：旧进程可能还在释放床位，等满 30 秒仍占着锁时不弹「已运行」，继续等并重试（约 3 分钟）
+        lock = updater.acquire_lock_after_update(instance_lock, wait_pids)
+    if lock is not None and getattr(sys, 'frozen', False):
+        # 拿到单实例锁才能确定没有别的实例在下载，此时才清暂存目录
+        updater.cleanup_staging(sys.platform, sys.executable, updater.BEDSIDE_MONITOR)
     if lock is None:
         QMessageBox.information(None, '床位监护已运行', '床位监护工作站已经运行，请切换到现有窗口。')
         return 0
