@@ -262,6 +262,14 @@ class Window(QMainWindow):
         self.password_settings=QPushButton('大屏密码')
         self.password_settings.clicked.connect(self.show_password_settings)
         self.wall.toolbar_widget.layout().addWidget(self.password_settings)
+        # 检查更新：只提示、不强制；自动检查由 main() 在启动后调用 updates.start()
+        from . import updater
+        self.updates=updater.UpdateController(updater.CAMERA_MONITOR,__version__,cloud_settings,
+            _UpdateHost(self),parent=self)
+        self.update_button=QPushButton('检查更新')
+        self.update_button.setToolTip('检查是否有新版本，有的话可以一键更新。')
+        self.update_button.clicked.connect(lambda:self.updates.check(manual=True))
+        self.wall.toolbar_widget.layout().addWidget(self.update_button)
         # 完整模式的两个开关。工具栏在傻瓜模式下整条隐藏，这两个也跟着看不见
         self.autostart_toggle=QCheckBox('开机自动启动')
         self.autostart_toggle.setToolTip('电脑开机登录后自动打开监控软件。')
@@ -1147,6 +1155,30 @@ class Window(QMainWindow):
         event.accept()
 
 
+class _UpdateHost:
+    """给更新模块用的窗口适配：什么时候不能更新、怎么走真正的退出路径。"""
+    def __init__(self,window):self.w=window
+
+    def window(self):return self.w
+
+    def base_url(self):
+        from .cloud import DEFAULT_BASE_URL
+        return getattr(getattr(self.w.cloud,'client',None),'base_url',None) or DEFAULT_BASE_URL
+
+    def blocked_reason(self):
+        w=self.w
+        # 傻瓜模式的全屏由云端管、没人在屏幕前；完整模式全屏时退出要大屏密码。
+        # 两种情况都不能绕过密码退出：先退出全屏再更新
+        if w.managed_fullscreen is not None:
+            return '本机处于由管理员控制的全屏模式，请联系管理员更新。'
+        if w.presentation:
+            return '现在是全屏状态，请先按 Esc 退出全屏（需要输入大屏密码），再更新。'
+        return ''
+
+    def quit_for_update(self):
+        # 已确认不在全屏/傻瓜模式，closeEvent 不会弹密码；其余清理（云端通道、线程、播放器）照常走
+        self.w.close()
+
 def allow_session_quit(app,window):
     # 关机、注销时系统要求所有程序退出；傻瓜模式平时拦着关闭，这时必须放行。
     # Qt 6.8 在 Windows 上收到 WM_QUERYENDSESSION，在 macOS 上走 applicationShouldTerminate
@@ -1177,6 +1209,9 @@ def log_startup(argv):
     logger.info('Camera Monitor %s 启动%s',__version__,'（开机自启）' if AUTOSTART_FLAG in argv else '')
 
 def main():
+    # 更新后重新打开时先等旧进程退出、清理 .old-update；放在最早，免得两个实例同时跑
+    from . import updater
+    sys.argv[1:]=updater.startup_housekeeping(sys.argv[1:],updater.CAMERA_MONITOR)
     app = QApplication(sys.argv)
     app.setApplicationName('Camera Monitor')
     # 要在设好程序名之后取目录，否则会落到没有程序名的公共目录里。
@@ -1189,6 +1224,8 @@ def main():
     window = Window()
     allow_session_quit(app,window)
     window.show()
+    updates=getattr(window,'updates',None)
+    if updates is not None:updates.start()
     sys.exit(app.exec())
 
 

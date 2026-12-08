@@ -665,6 +665,14 @@ class BedsideWindow(QMainWindow):
             action.triggered.connect(lambda _checked=False, v=value: self.apply_theme(v))
             self.theme_group.addAction(action)
             self.theme_actions[value] = action
+        self.settings_menu.addSeparator()
+        # 检查更新：只提示、不强制；自动检查由 main() 在启动后调用 updates.start()
+        from camera_monitor import updater
+        from . import __version__
+        self.updates = updater.UpdateController(updater.BEDSIDE_MONITOR, __version__, settings,
+                                                _UpdateHost(self), parent=self)
+        self.update_action = self.settings_menu.addAction(f'检查更新（当前 v{__version__}）',
+                                                          lambda: self.updates.check(manual=True))
         self.account_button = QToolButton()
         self.account_button.setText('工作站')
         self.account_button.setObjectName('ghost')
@@ -1619,6 +1627,31 @@ class BedsideWindow(QMainWindow):
         self.shutdown_complete.emit()
 
 
+class _UpdateHost:
+    """给更新模块用的窗口适配：什么时候不能更新、怎么走真正的退出路径。"""
+
+    def __init__(self, window):
+        self.w = window
+
+    def window(self):
+        return self.w
+
+    def base_url(self):
+        return getattr(getattr(self.w.controller, 'client', None), 'base_url', None) or DEFAULT_BASE_URL
+
+    def blocked_reason(self):
+        # 全屏时退出需要全屏密码，更新不能绕过：先退出全屏再更新
+        if self.w.isFullScreen():
+            return '现在是全屏状态，请先退出全屏（需要输入全屏密码），再更新。'
+        if self.w.quitting:
+            return '软件正在退出。'
+        return ''
+
+    def quit_for_update(self):
+        # 走 closeEvent -> begin_quit：先释放认领、停掉画面，等 shutdown_complete 才真正退出
+        self.w.close()
+
+
 class QuitGuard(QObject):
     def __init__(self, window):
         super().__init__(window)
@@ -1656,6 +1689,9 @@ def main(argv=None):
     parser.add_argument('--server', default=DEFAULT_BASE_URL)
     parser.add_argument('--autostart', action='store_true')
     parser.add_argument('--fullscreen', action='store_true')
+    # 更新后重新打开：先等旧进程退出（它在释放床位），再往下走，避免两个实例同时认领床位
+    from camera_monitor import updater
+    argv = updater.startup_housekeeping(sys.argv[1:] if argv is None else argv, updater.BEDSIDE_MONITOR)
     args = parser.parse_args(argv)
     app = QApplication.instance() or QApplication(sys.argv[:1])
     QCoreApplication.setOrganizationName('BedsideMonitor')
@@ -1687,6 +1723,7 @@ def main(argv=None):
     if args.fullscreen or window.auto_fullscreen.isChecked():
         QTimer.singleShot(5000 if args.autostart else 0, window.showFullScreen)
     QTimer.singleShot(0, controller.restore)
+    window.updates.start()
     return app.exec()
 
 
