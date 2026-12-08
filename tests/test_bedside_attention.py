@@ -119,7 +119,8 @@ class WindowAttentionTests(unittest.TestCase):
     def test_default_sound_follows_selection_then_focus_and_restores_selection(self):
         self.playable(); w = self.window
         w.default_audio_action.trigger()
-        self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+        # 新规则：没有放大也没有点选时听第一床（旧规则是未选中时静音）
+        self.assertTrue(w.tiles[7].want_audio); self.assertFalse(w.tiles[8].want_audio)
         QTest.mouseClick(w.tiles[7].surface, Qt.MouseButton.LeftButton)
         APP.processEvents(); self.assertTrue(w.tiles[7].want_audio)
         w.call_auto_action.trigger()
@@ -151,7 +152,8 @@ class WindowAttentionTests(unittest.TestCase):
         self.controller._claims([claim(id=8, claim_id=8, bed_id=11)], replace=True)
         APP.processEvents()
         self.assertFalse(old.want_audio); self.assertIsNone(w.focus_bed)
-        self.assertFalse(w.tiles[8].want_audio)
+        # 新规则：目标释放后顺延到剩下的第一床（旧规则是静音）
+        self.assertTrue(w.tiles[8].want_audio)
 
     def test_repeat_snapshot_does_not_restart_listening_decoder(self):
         self.playable(); w = self.window
@@ -207,7 +209,8 @@ class WindowAttentionTests(unittest.TestCase):
         w.bed_list.setCurrentRow(1); APP.processEvents()
         self.assertFalse(w.tiles[7].want_audio); self.assertTrue(w.tiles[8].want_audio)
         w.bed_list.setCurrentRow(2); APP.processEvents()
-        self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+        # 新规则：选了未认领的床等于没选，回到第一床（旧规则是静音）
+        self.assertTrue(w.tiles[7].want_audio); self.assertFalse(w.tiles[8].want_audio)
 
     def test_scroll_position_restores_after_last_alarm_clears(self):
         w = self.window
@@ -226,7 +229,9 @@ class WindowAttentionTests(unittest.TestCase):
         w.call_auto_action.trigger(); w.sleep_auto_action.trigger(); w.default_audio_action.trigger()
         for action in w.alarm_type_actions.values(): action.trigger()
         loaded = AttentionPolicy(w.settings)
-        self.assertTrue(loaded.call_auto and loaded.sleep_auto and loaded.default_audio)
+        # 新规则：类型全部取消会自动关闭总开关（旧规则是总开关保持开着但不放大）
+        self.assertTrue(loaded.call_auto and loaded.default_audio)
+        self.assertFalse(loaded.sleep_auto); self.assertFalse(w.sleep_auto_action.isChecked())
         self.assertEqual(loaded.types, set())
         self.send(snapshot(10, event('bed_band', type='alarmLeftBed')))
         self.assertIsNone(w.focus_bed)
@@ -253,3 +258,101 @@ class WindowAttentionTests(unittest.TestCase):
         self.send(snapshot(10))
         self.assertEqual(w.selected_bed, 11)
         self.assertTrue(w.tiles[8].want_audio); self.assertFalse(w.tiles[7].want_audio)
+
+
+class AttentionLinkageTests(unittest.TestCase):
+    """床带报警总开关与报警类型联动。"""
+    setUp = WindowAttentionTests.setUp
+    cleanup = WindowAttentionTests.cleanup
+    send = WindowAttentionTests.send
+
+    def saved(self):
+        return AttentionPolicy(self.window.settings)
+
+    def test_checking_any_type_turns_master_on(self):
+        w = self.window
+        for a in w.alarm_type_actions.values(): a.trigger()
+        self.assertFalse(w.sleep_auto_action.isChecked())
+        w.alarm_type_actions['alarmLeftBed'].trigger()
+        self.assertTrue(w.sleep_auto_action.isChecked()); self.assertTrue(w.attention.sleep_auto)
+        self.assertEqual(self.saved().types, {'alarmLeftBed'}); self.assertTrue(self.saved().sleep_auto)
+
+    def test_unchecking_all_types_turns_master_off(self):
+        w = self.window; w.sleep_auto_action.trigger()
+        self.assertTrue(w.attention.sleep_auto)
+        for a in w.alarm_type_actions.values(): a.trigger()
+        self.assertFalse(w.sleep_auto_action.isChecked()); self.assertFalse(w.attention.sleep_auto)
+        self.assertFalse(self.saved().sleep_auto); self.assertEqual(self.saved().types, set())
+
+    def test_master_on_with_no_types_selects_all(self):
+        w = self.window
+        for a in w.alarm_type_actions.values(): a.trigger()
+        w.sleep_auto_action.trigger()
+        self.assertTrue(all(a.isChecked() for a in w.alarm_type_actions.values()))
+        self.assertEqual(w.attention.types, set(ALARM_TYPES)); self.assertTrue(w.attention.sleep_auto)
+        self.assertEqual(self.saved().types, set(ALARM_TYPES))
+
+    def test_master_off_keeps_type_selection_and_state_survives_restart(self):
+        w = self.window
+        for k, a in w.alarm_type_actions.items():
+            if k not in ('alarmSitup', 'alarmOnBed'): a.trigger()
+        self.assertTrue(w.sleep_auto_action.isChecked())
+        w.sleep_auto_action.trigger()
+        self.assertFalse(w.attention.sleep_auto)
+        self.assertEqual({k for k, a in w.alarm_type_actions.items() if a.isChecked()}, {'alarmSitup', 'alarmOnBed'})
+        loaded = self.saved()
+        self.assertFalse(loaded.sleep_auto); self.assertEqual(loaded.types, {'alarmSitup', 'alarmOnBed'})
+
+    def test_call_auto_is_independent(self):
+        w = self.window; w.call_auto_action.trigger()
+        for a in w.alarm_type_actions.values(): a.trigger()
+        self.assertTrue(w.call_auto_action.isChecked()); self.assertFalse(w.sleep_auto_action.isChecked())
+
+
+class AutoListenTests(unittest.TestCase):
+    setUp = WindowAttentionTests.setUp
+    cleanup = WindowAttentionTests.cleanup
+    send = WindowAttentionTests.send
+    playable = WindowAttentionTests.playable
+
+    def test_off_means_silent(self):
+        self.playable()
+        self.assertFalse(any(t.want_audio for t in self.window.tiles.values()))
+
+    def test_first_bed_listens_when_connected_and_only_one(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger()
+        self.assertEqual([c for c, t in w.tiles.items() if t.want_audio], [7])
+
+    def test_priority_focus_over_selected_over_first(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger(); w.call_auto_action.trigger()
+        w.select_bed(11); APP.processEvents()
+        self.assertEqual([c for c, t in w.tiles.items() if t.want_audio], [8])
+        self.send(snapshot(10, event()))
+        self.assertEqual([c for c, t in w.tiles.items() if t.want_audio], [7])
+        self.send(snapshot(10))
+        self.assertEqual([c for c, t in w.tiles.items() if t.want_audio], [8])
+
+    def test_manual_mute_of_first_bed_sticks_until_target_changes(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger()
+        w.toggle_listen(7); APP.processEvents()
+        self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+        for _ in range(3): self.controller._emit_claims(); APP.processEvents()
+        self.assertFalse(any(t.want_audio for t in w.tiles.values()))
+        w.select_bed(11); APP.processEvents()
+        self.assertTrue(w.tiles[8].want_audio)
+
+    def test_stopped_first_bed_hands_over_to_next_and_back(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger()
+        w.tiles[7].toggle_video(); APP.processEvents()
+        self.assertFalse(w.tiles[7].want_audio); self.assertTrue(w.tiles[8].want_audio)
+        w.tiles[7].toggle_video(); APP.processEvents()
+        self.assertTrue(w.tiles[7].want_audio); self.assertFalse(w.tiles[8].want_audio)
+
+    def test_released_first_bed_moves_to_next(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger()
+        self.controller._claims([claim(id=8, claim_id=8, bed_id=11)], replace=True); APP.processEvents()
+        self.assertEqual([c for c, t in w.tiles.items() if t.want_audio], [8])
+
+    def test_turning_off_stops_listening(self):
+        self.playable(); w = self.window; w.default_audio_action.trigger(); w.default_audio_action.trigger()
+        self.assertFalse(any(t.want_audio for t in w.tiles.values()))

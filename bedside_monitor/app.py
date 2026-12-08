@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import logging
+import logging.handlers
+import os
 import sys
 import threading
 import time
@@ -16,6 +19,7 @@ from camera_monitor.playback import VideoSurface
 from camera_monitor.screen_lock import ScreenLock, request_unlock, PasswordSettingsDialog
 from camera_monitor.autostart import failure_message
 from camera_monitor.choices import ChoiceButton
+from camera_monitor.fullscreen_guard import FullscreenGuard, FULLSCREEN_CHECKS_MS, FULLSCREEN_GUARD_SECONDS
 from .api import BedsideClient, DEFAULT_BASE_URL
 from .autostart import BedsideAutoStart
 from .state import title as original_title, resident, alert_entries, claim_id, playback_url, unavailable, bed_claim_state
@@ -29,6 +33,9 @@ from .attention import AttentionPolicy, ALARM_TYPES
 from .history import stop_retired
 from .recording import (RecordingSpec, default_directory, cleanup_old, DEFAULT_RETENTION_DAYS, DiskGuard,
                         SPACE_TEXT, MIN_FREE_BYTES)
+
+logger = logging.getLogger(__name__)
+LOG_FILE = 'bedside_monitor.log'
 
 
 
@@ -550,6 +557,8 @@ class BedsideWindow(QMainWindow):
         self.close_allowed = False
         self.quitting = False
         self.session_ending = False
+        # 启动自动全屏后的保护期：被系统挤出全屏时悄悄拉回去（见 camera_monitor/fullscreen_guard.py）
+        self.fullscreen_guard = FullscreenGuard()
         self.lock = ScreenLock(settings)
         self.setWindowTitle('床位监护 · 护理工作站')
         self.resize(1440, 900)
@@ -633,7 +642,7 @@ class BedsideWindow(QMainWindow):
             action.setChecked(key in self.attention.types)
             action.toggled.connect(lambda checked, k=key: self.set_alarm_type(k, checked))
             self.alarm_type_actions[key] = action
-        self.default_audio_action = self.attention_action('默认收听选中床位', 'default_audio')
+        self.default_audio_action = self.attention_action('连上画面自动收听', 'default_audio')
         self.settings_menu.addSeparator()
         self.recording_enabled = str(settings.value('recording/enabled', False)).lower() in ('1', 'true')
         self.recording_dir = str(settings.value('recording/dir', '') or '') or default_directory()
@@ -1341,7 +1350,11 @@ class BedsideWindow(QMainWindow):
 
     def set_attention(self, name, checked):
         setattr(self.attention, name, checked)
+        if name == 'sleep_auto' and checked and not self.attention.types:
+            # 打开床带报警自动放大时一个类型都没选：默认全选，否则开了也不会放大
+            self.attention.types = set(ALARM_TYPES)
         self.attention.save(self.settings)
+        self.sync_attention_actions()
         if name == 'default_audio':
             self.audio_policy_key = None
             if not checked:
@@ -1354,8 +1367,21 @@ class BedsideWindow(QMainWindow):
             self.attention.types.add(key)
         else:
             self.attention.types.discard(key)
+        # 勾上任一类型就打开总开关；类型全取消就关掉总开关（取消总开关则不动类型勾选）
+        self.attention.sleep_auto = bool(self.attention.types)
         self.attention.save(self.settings)
+        self.sync_attention_actions()
         self.update_attention()
+
+    def sync_attention_actions(self):
+        """让菜单勾选与策略一致；blockSignals 避免总开关与类型互相触发。"""
+        pairs = [(self.sleep_auto_action, self.attention.sleep_auto)]
+        pairs += [(a, k in self.attention.types) for k, a in self.alarm_type_actions.items()]
+        for action, checked in pairs:
+            if action.isChecked() != checked:
+                action.blockSignals(True)
+                action.setChecked(checked)
+                action.blockSignals(False)
 
     def select_bed(self, bed_id):
         owned = {int(t.claim['bed_id']) for t in self.tiles.values()}
@@ -1366,8 +1392,18 @@ class BedsideWindow(QMainWindow):
         self.follow_audio()
 
     def audio_target_key(self):
-        bed_id = self.focus_bed if self.focus_bed is not None else self.selected_bed
-        tile = next((t for t in self.tiles.values() if int(t.claim['bed_id']) == bed_id), None)
+        # 优先级：报警自动放大的床 > 手动点选的床 > 第一床（画面显示顺序的第一个）。
+        # 只收听能播放的床；目标床断开、停止画面或释放时顺延到下一个符合条件的床。
+        def playable(tile):
+            return tile.want_video and bool(tile.active_url) and not tile.retiring
+        tiles = list(self.tiles.values())
+        for bed_id in (self.focus_bed, self.selected_bed):
+            if bed_id is None:
+                continue
+            tile = next((t for t in tiles if int(t.claim['bed_id']) == bed_id and playable(t)), None)
+            if tile:
+                return (tile.cid, tile.active_url, tile.want_video)
+        tile = next((t for t in tiles if playable(t)), None)
         return (tile.cid, tile.active_url, tile.want_video) if tile else (None, '', False)
 
     def follow_audio(self):
@@ -1576,7 +1612,46 @@ class BedsideWindow(QMainWindow):
 
     def exit_fullscreen(self):
         if self.isFullScreen() and request_unlock(self, self.lock):
+            # 用户输对密码正常退出：保护期立即取消，之后不得再被拉回全屏
+            self.fullscreen_guard.cancel()
             self.showNormal()
+
+    def start_fullscreen(self):
+        """启动时自动全屏：进全屏并开保护期，保护期内被系统挤出会自动重新全屏（不弹密码）。"""
+        if self.quitting or self.session_ending or self.close_allowed:
+            return
+        logger.info('启动自动全屏（保护期 %d 秒）', FULLSCREEN_GUARD_SECONDS)
+        self.fullscreen_guard.arm()
+        self.showFullScreen()
+        self.raise_()
+        self.activateWindow()
+        for delay in FULLSCREEN_CHECKS_MS:
+            QTimer.singleShot(delay, self, self.check_fullscreen)
+
+    def reassert_fullscreen(self):
+        if self.quitting or self.session_ending or self.close_allowed or not self.fullscreen_guard.active:
+            return
+        if self.isFullScreen():
+            return
+        logger.info('保护期内被系统退出全屏，重新全屏，不弹密码')
+        self.showFullScreen()
+        self.raise_()
+        self.activateWindow()
+
+    def check_fullscreen(self):
+        # 系统挤窗口不一定都报状态变化，自动全屏后隔几拍主动看一眼
+        if self.fullscreen_guard.active and not self.isFullScreen():
+            self.reassert_fullscreen()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, 'fullscreen_guard'):
+            was = bool(event.oldState() & Qt.WindowState.WindowFullScreen)
+            now = self.isFullScreen()
+            if was != now:
+                logger.info('%s全屏（保护期=%s）', '进入' if now else '退出', self.fullscreen_guard.active)
+            if was and not now and self.fullscreen_guard.active:
+                QTimer.singleShot(0, self, self.reassert_fullscreen)
 
     def closeEvent(self, event):
         if self.close_allowed:
@@ -1597,6 +1672,7 @@ class BedsideWindow(QMainWindow):
         if self.quitting:
             return
         self.quitting = True
+        self.fullscreen_guard.cancel()
         self.avatar_cache.clear()
         if self.history_dialog is not None:
             self.history_dialog.close()
@@ -1707,6 +1783,29 @@ def instance_lock(path=None):
     return lock if lock.tryLock(0) else None
 
 
+def setup_logging(directory=None):
+    """现场出问题靠日志：写到数据目录 logs 下，满 1 MB 轮换留 3 份；打不开就不写，不影响软件运行。"""
+    if directory is None:
+        data = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+        if not data:
+            return None
+        directory = os.path.join(data, 'logs')
+    root = logging.getLogger()
+    path = os.path.abspath(os.path.join(directory, LOG_FILE))
+    for existing in root.handlers:
+        if getattr(existing, 'baseFilename', None) == path:
+            return existing
+    try:
+        os.makedirs(directory, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(path, maxBytes=1024 * 1024, backupCount=3, encoding='utf-8')
+    except OSError:
+        return None
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s: %(message)s'))
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    return handler
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='床位监护护理工作站')
     parser.add_argument('--server', default=DEFAULT_BASE_URL)
@@ -1736,6 +1835,7 @@ def main(argv=None):
     if lock is None:
         QMessageBox.information(None, '床位监护已运行', '床位监护工作站已经运行，请切换到现有窗口。')
         return 0
+    setup_logging()
     settings = QSettings('BedsideMonitor', 'Workstation')
     try:
         client = BedsideClient(args.server)
@@ -1756,8 +1856,10 @@ def main(argv=None):
     window.show()
     if window.auto.isChecked():
         window.set_autostart(True)
+    logger.info('启动：start_fullscreen=%s --fullscreen=%s --autostart=%s',
+                window.auto_fullscreen.isChecked(), args.fullscreen, args.autostart)
     if args.fullscreen or window.auto_fullscreen.isChecked():
-        QTimer.singleShot(5000 if args.autostart else 0, window.showFullScreen)
+        QTimer.singleShot(5000 if args.autostart else 0, window.start_fullscreen)
     QTimer.singleShot(0, controller.restore)
     window.updates.start()
     return app.exec()
