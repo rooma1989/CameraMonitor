@@ -353,6 +353,8 @@ class ZipTests(UpdaterCase):
 
 class InstallPlanTests(UpdaterCase):
     def test_plan_install_windows(self):
+        # Windows CI 的临时目录在 AppData\\Local\\Temp 下，会被判为临时位置；这里只测安装规划本身
+        self.patch(u, '_is_temporary', lambda *a, **k: False)
         exe = self.tmp / 'apps' / 'BedsideMonitor.exe'
         exe.parent.mkdir()
         exe.write_bytes(b'old')
@@ -392,6 +394,8 @@ class InstallPlanTests(UpdaterCase):
         self.assertIsNone(u.bundle_path_from_executable('/usr/bin/python3'))
 
     def test_plan_install_probes_real_write_not_os_access(self):
+        # Windows CI 的临时目录在 AppData\\Local\\Temp 下，会被判为临时位置；这里只测安装规划本身
+        self.patch(u, '_is_temporary', lambda *a, **k: False)
         exe = self.tmp / 'apps' / 'BedsideMonitor.exe'
         exe.parent.mkdir()
         exe.write_bytes(b'x')
