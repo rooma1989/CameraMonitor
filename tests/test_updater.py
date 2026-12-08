@@ -801,7 +801,7 @@ def staged(tmp_path, host=None, **kw):
     new = tmp_path / '.st' / 'BedsideMonitor.exe'
     new.parent.mkdir()
     new.write_bytes(b'NEW')
-    ctl = controller(None if False else kw.pop('qapp'), tmp_path, host=host, executable=str(exe), **kw)
+    ctl = controller(kw.pop('qapp'), tmp_path, host=host, executable=str(exe), **kw)
     ctl.plan = u.InstallTarget(exe, new.parent, 'BedsideMonitor.exe')
     ctl._on_checked((info(), True), '', True)
     return ctl, exe, new
