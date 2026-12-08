@@ -370,3 +370,48 @@ class ShutdownQueueTests(unittest.TestCase):
                 api.block.set(); c.shutdown()
                 until(lambda: not any(w and w.isRunning() for w in (c.worker, c.renewal_worker, c.exit_worker)), 4)
                 c.timer.stop(); c.deleteLater(); APP.processEvents()
+
+
+NETWORK_TEXT = '无法连接机构服务，正在尝试恢复，请检查网络。'
+
+
+class NetworkNoticeTests(UiFixture):
+    def fail_network(self, kind='alerts'):
+        self.base.login()
+        self.c._request(kind, self.c.client.alerts, ('one',), 3)
+        self.worker_fail(kind)
+    def worker_fail(self, kind, error=None):
+        self.base.worker.failure.emit(self.base.tag(kind), error or ApiError(message=NETWORK_TEXT, network=True))
+    def succeed(self, kind):
+        self.base.worker.result.emit(self.base.tag(kind), {})
+    def test_network_notice_hides_after_later_success(self):
+        self.fail_network()
+        self.assertFalse(self.window.notice.isHidden()); self.assertEqual(self.window.notice.text(), NETWORK_TEXT)
+        self.c._request('alerts', self.c.client.alerts, ('one',), 3)
+        self.succeed('alerts')
+        self.assertTrue(self.window.notice.isHidden())
+    def test_network_notice_hides_when_realtime_channel_online(self):
+        self.fail_network()
+        self.c._online(True)
+        self.assertTrue(self.window.notice.isHidden())
+    def test_network_notice_stays_while_failures_continue(self):
+        self.fail_network()
+        for _ in range(3):
+            self.c._request('alerts', self.c.client.alerts, ('one',), 3)
+            self.worker_fail('alerts')
+            self.assertFalse(self.window.notice.isHidden()); self.assertEqual(self.window.notice.text(), NETWORK_TEXT)
+    def test_other_notice_is_not_hidden_by_successful_request(self):
+        self.fail_network()
+        self.window.show_notice('暂未收到释放确认，关闭后认领会在心跳超时后自动释放。')
+        self.c._request('alerts', self.c.client.alerts, ('one',), 3)
+        self.succeed('alerts')
+        self.assertFalse(self.window.notice.isHidden())
+        self.assertIn('释放确认', self.window.notice.text())
+    def test_non_network_failure_is_not_tracked_as_network(self):
+        self.base.login()
+        self.c._request('alerts', self.c.client.alerts, ('one',), 3)
+        self.worker_fail('alerts', ApiError(message='机构服务返回异常，请稍后重试。'))
+        self.assertFalse(self.window.notice.isHidden())
+        self.c._request('alerts', self.c.client.alerts, ('one',), 3)
+        self.succeed('alerts')
+        self.assertFalse(self.window.notice.isHidden())

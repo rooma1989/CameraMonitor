@@ -26,8 +26,9 @@ PERMANENT_FAILURES = frozenset(('INVALID_AUTH_CODE', 'PROFILE_DISABLED', 'PROFIL
 
 
 class ApiError(Exception):
-    def __init__(self, code='', status=0, data=None, message=None):
+    def __init__(self, code='', status=0, data=None, message=None, network=False):
         self.failure_code, self.status = code, status
+        self.network = bool(network)   # 请求没到达机构服务（连接失败/超时），恢复后提示可自动收起
         # 仅保留不含凭据的占用者信息；不把任意服务端 JSON 挂到异常上。
         self.occupant = (data or {}).get('occupant', {})
         super().__init__(message or MESSAGES.get(code, '暂时无法完成操作，请稍后重试。'))
@@ -87,7 +88,7 @@ class BedsideClient:
             response = self.session.request(method, self.base_url + path, headers=headers, json=body,
                                             timeout=timeout, allow_redirects=False)
         except requests.RequestException:
-            raise ApiError(message='无法连接机构服务，正在尝试恢复，请检查网络。') from None
+            raise ApiError(message='无法连接机构服务，正在尝试恢复，请检查网络。', network=True) from None
         try:
             envelope = response.json()
         except Exception:

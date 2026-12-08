@@ -534,6 +534,7 @@ class Tile(QFrame):
 
 
 class BedsideWindow(QMainWindow):
+    network_notice_text = ''   # 当前黄条若是网络失败提示，记下其文字，网络恢复时才收起
     shutdown_complete = Signal()
     space_paused_changed = Signal(bool)
     retention_counted = Signal(int, int)
@@ -743,6 +744,8 @@ class BedsideWindow(QMainWindow):
         controller.claims_changed.connect(self.claims_changed)
         controller.alerts_changed.connect(self.alerts_changed)
         controller.notice.connect(self.show_notice)
+        controller.network_notice.connect(self.show_network_notice)
+        controller.network_restored.connect(self.hide_network_notice)
         controller.lost_claims_changed.connect(self.lost_claims_changed)
         controller.pending_changed.connect(self.schedule_render_beds)
         controller.session_changed.connect(self.session_changed)
@@ -1104,8 +1107,19 @@ class BedsideWindow(QMainWindow):
         self.claim_bar.hide()
 
     def show_notice(self, text):
+        self.network_notice_text = ''
         self.notice.setText(text)
         self.notice.show()
+
+    def show_network_notice(self, text):
+        self.show_notice(text)
+        self.network_notice_text = text
+
+    def hide_network_notice(self):
+        # 只收起网络失败提示；黄条已换成其他内容（或已被收起）时不动。
+        if self.network_notice_text and not self.notice.isHidden() and self.notice.text() == self.network_notice_text:
+            self.notice.hide()
+        self.network_notice_text = ''
 
     def connection_changed(self, online):
         self.connection.setText('● 实时连接' if online else '● 重连中…' if self.controller.logged_in else '● 请重新登录')

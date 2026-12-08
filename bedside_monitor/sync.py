@@ -87,6 +87,8 @@ class Controller(QObject):
     claims_changed = Signal(object)
     alerts_changed = Signal(object)
     notice = Signal(str)
+    network_notice = Signal(str)     # 网络失败类提示；网络恢复后窗口可自动收起
+    network_restored = Signal()
     session_changed = Signal(object)
     connection_changed = Signal(bool)
     busy_changed = Signal(bool)
@@ -138,6 +140,7 @@ class Controller(QObject):
         self.logged_in = self.closing = self.logging_out = False
         self.last_beat = self.last_alerts = self.last_beds = -1000.0
         self.local_ip = ''
+        self.network_down = False
         self.uid = str(settings.value('client_uid', '') or uuid.uuid4().hex)
         settings.setValue('client_uid', self.uid)
         settings.sync()
@@ -156,6 +159,18 @@ class Controller(QObject):
         if session and session.get('auth_code'):
             self.persisted_token = session.get('token', '')
             self.login(session['auth_code'])
+
+    def _notify_error(self, text, error):
+        if getattr(error, 'network', False):
+            self.network_down = True
+            self.network_notice.emit(text)
+        else:
+            self.notice.emit(text)
+
+    def _network_ok(self):
+        if self.network_down:
+            self.network_down = False
+            self.network_restored.emit()
 
     def _request(self, kind, fn, args=(), priority=10, release_bed_id=None):
         if (self.closing and kind != 'quit') or (self.logging_out and kind not in ('logout', 'quit')):
@@ -264,12 +279,12 @@ class Controller(QObject):
         self.busy_changed.emit(True)
         self._request('login', self.client.login, (self.auth_code, self.uid, platform.node()[:120], __version__), 0)
 
-    def _retry_login(self, message):
+    def _retry_login(self, message, error=None):
         delay = min(30, 2 ** min(self.login_attempt + 1, 5))
         self.login_attempt += 1
         self.login_retry_at = self.clock() + delay
         self.timer.start()
-        self.notice.emit(f'{message} 将在{delay}秒后自动重试。')
+        self._notify_error(f'{message} 将在{delay}秒后自动重试。', error)
 
     def refresh(self):
         if self.logged_in:
@@ -463,6 +478,7 @@ class Controller(QObject):
         context = self.pending.pop(tag, None)
         if not context or context['epoch'] != self.epoch:
             return
+        self._network_ok()
         kind = context['kind']
         if kind == 'quit':
             self._finish_quit()
@@ -589,7 +605,7 @@ class Controller(QObject):
         elif origin in ('restore', 'first'):
             self._note(text)
         else:
-            self.notice.emit(text)
+            self._notify_error(text, error)
 
     def _handle_failure(self, tag, error):
         context = self.pending.pop(tag, None)
@@ -613,7 +629,7 @@ class Controller(QObject):
         elif kind == 'login' and error.status in (401, 403):
             self._revoke('工作站登录授权被拒绝，请联系管理员核对授权码。')
         elif kind == 'login':
-            self._retry_login(str(error))
+            self._retry_login(str(error), error)
         elif kind == 'logout':
             self._revoke('已退出登录；暂未收到释放确认，认领将在心跳超时后自动释放。')
             if self.closing:
@@ -625,7 +641,7 @@ class Controller(QObject):
                 self.intentional_releases.discard(int(kind.split(':')[1]))
             elif kind == 'release-all':
                 self.intentional_releases.clear()
-            self.notice.emit(str(error))
+            self._notify_error(str(error), error)
 
     def _open_channel(self, url):
         if self.channel:
@@ -652,6 +668,7 @@ class Controller(QObject):
     def _online(self, online):
         self.connection_changed.emit(online)
         if online:
+            self._network_ok()
             self.channel.send(dict(self.heartbeat_payload(), type='heartbeat'))
         else:
             self.last_beat = self.last_alerts = -1000.0
