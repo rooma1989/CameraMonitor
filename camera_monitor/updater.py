@@ -558,9 +558,18 @@ def rollback_swap(target, replace=os.replace):
         if failed.exists() or failed.is_symlink():
             _clear(failed)
         replace(target, failed)
-        replace(old, target)
     except OSError:
         logger.error('回滚到原程序失败：%s', target)
+        return False
+    try:
+        replace(old, target)
+    except OSError:
+        # 原程序放不回来：至少把新版挪回去，保证有一个能用的程序
+        logger.error('回滚到原程序失败，改为保留新版本：%s', target)
+        try:
+            replace(failed, target)
+        except OSError:
+            logger.error('连新版本也放不回原路径：%s', target)
         return False
     try:
         _clear(failed)
@@ -822,6 +831,72 @@ def startup_housekeeping(argv, spec, platform=None, executable=None, frozen=None
     return rest, pids
 
 
+_hard_exit = os._exit   # 测试里替换；强制退出路径用
+
+
+def close_other_windows(main_window):
+    """更新退出前关掉主窗口以外所有可见的顶层窗口（独立播放器等），返回被关掉的列表，放弃更新时用来恢复。"""
+    from PySide6.QtWidgets import QApplication
+    closed = []
+    for top in QApplication.topLevelWidgets():
+        if top is not main_window and top.isVisible():
+            top.close()
+            closed.append(top)
+    return closed
+
+
+def restore_windows(main_window, closed):
+    """放弃更新后尽量恢复：能恢复的重新显示，主窗口必须可用。返回没能恢复的窗口数。"""
+    failed = 0
+    for top in closed or []:
+        try:
+            top.show()
+        except RuntimeError:   # 窗口对象已被销毁
+            failed += 1
+    try:
+        main_window.show()
+        main_window.raise_()
+        main_window.activateWindow()
+    except RuntimeError:
+        failed += 1
+    return failed
+
+
+def describe_threads():
+    return ', '.join(f'{t.name}{"(daemon)" if t.daemon else ""}' for t in threading.enumerate())
+
+
+class WaitNotice:
+    """更新后启动等旧进程退出/等单实例锁期间（最长约 3.5 分钟）的小提示窗，免得护士反复双击。"""
+
+    def __init__(self, title, text='正在完成更新，请稍候…'):
+        QtCore, QtGui, QtWidgets = _qt()
+        self.app = QtWidgets.QApplication.instance()
+        self.dialog = QtWidgets.QDialog()
+        self.dialog.setWindowTitle(title)
+        self.dialog.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
+        layout = QtWidgets.QVBoxLayout(self.dialog)
+        label = QtWidgets.QLabel(text)
+        label.setContentsMargins(24, 16, 24, 16)
+        layout.addWidget(label)
+        self.dialog.show()
+        self.pump(0)
+
+    def pump(self, seconds):
+        """等待期间保持界面响应，而不是冻住。"""
+        end = time.monotonic() + seconds
+        while True:
+            if self.app is not None:
+                self.app.processEvents()
+            if time.monotonic() >= end:
+                return
+            time.sleep(min(0.05, max(0.0, end - time.monotonic())))
+
+    def close(self):
+        self.dialog.close()
+        self.dialog.deleteLater()
+
+
 # ---------- 稍后 / 跳过此版本 ----------
 
 class UpdatePolicy:
@@ -999,6 +1074,7 @@ def _make_controller_class():
             self.preparing = False
             self.cancelled = False
             self.relaunch_pending = False
+            self.forced_exit = False
             self.quit_timeout_ms = quit_timeout_ms
             self.quit_timer = QtCore.QTimer(self)
             self.quit_timer.setSingleShot(True)
@@ -1258,10 +1334,18 @@ def _make_controller_class():
             if not self.relaunch_pending:
                 return
             if self.host.quit_started():
-                logger.warning('更新退出超时，强制结束并重新打开')
+                try:
+                    state = self.host.describe()
+                except Exception:
+                    state = '未知'
+                logger.warning('更新退出超时，强制结束并重新打开。未结束的状态：%s；线程：%s', state, describe_threads())
+                self.forced_exit = True
                 app = QtWidgets.QApplication.instance()
                 if app is not None:
-                    app.quit()
+                    # exit() 不经过 closeEvent，也不会被吞 Quit 事件的过滤器拦住；exec() 返回前会发 aboutToQuit
+                    app.exit(0)
+                else:
+                    self._finish()
                 return
             self._abort_update('更新未完成，请稍后再试。')
 
@@ -1275,7 +1359,9 @@ def _make_controller_class():
                     pass
             if self.plan is not None:
                 shutil.rmtree(self.plan.staging, ignore_errors=True)
-            self.host.resume_after_abort()
+            failed = self.host.resume_after_abort()
+            if failed:
+                text += '\n有部分窗口没能恢复，请重新打开需要的画面。'
             self.message('warn', f'{self.spec.title} · 更新', text)
 
         def _finish(self):
@@ -1299,6 +1385,11 @@ def _make_controller_class():
                     self.record_failure(error)
                 except Exception:
                     pass
+            if self.forced_exit:
+                # 强制退出时可能还有线程没结束，正常退出会崩溃：新程序拉起后直接结束进程
+                logger.warning('强制退出：直接结束进程')
+                logging.shutdown()
+                _hard_exit(0)
 
         def shutdown(self):
             if self.cancel_event is not None:

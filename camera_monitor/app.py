@@ -1178,9 +1178,8 @@ class _UpdateHost:
     def quit_for_update(self):
         # 已确认不在全屏/傻瓜模式，closeEvent 不会弹密码；其余清理（云端通道、线程、播放器）照常走。
         # 独立的播放器等顶层窗口也要关，否则 closeEvent 里的重试会一直等它们
-        for top in QApplication.topLevelWidgets():
-            if top is not self.w and top.isVisible():
-                top.close()
+        from . import updater
+        self.closed_windows=updater.close_other_windows(self.w)
         self.w.close()
 
     def quit_started(self):
@@ -1188,7 +1187,14 @@ class _UpdateHost:
         return bool(self.w.closing)
 
     def resume_after_abort(self):
-        pass
+        from . import updater
+        return updater.restore_windows(self.w,getattr(self,'closed_windows',[]))
+
+    def describe(self):
+        w=self.w
+        return (f'closing={w.closing} worker_running={bool(w.worker and w.worker.isRunning())} '
+                f'cloud_busy={w.cloud.busy()} thumbnails_busy={w.thumbnails.busy()} '
+                f'players_busy={sum(1 for p in w.players if p.busy())}')
 
 def allow_session_quit(app,window):
     # 关机、注销时系统要求所有程序退出；傻瓜模式平时拦着关闭，这时必须放行。

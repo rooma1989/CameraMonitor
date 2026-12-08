@@ -23,6 +23,24 @@ URL = 'https://tj.example.cn/downloads/updates/bedside-monitor'
 BED = u.BEDSIDE_MONITOR
 
 
+@pytest.fixture(autouse=True)
+def isolate_controllers(monkeypatch):
+    """控制器会往全局 QApplication 的 aboutToQuit 上挂 _finish：每个测试结束后把它们都解除，
+    并默认把强制退出的 os._exit 换成空操作，免得后面的真实事件循环测试误触发别的测试留下的控制器。"""
+    created = []
+    real = u.UpdateController.__init__
+    monkeypatch.setattr(u, '_hard_exit', lambda code: None)
+
+    def tracking(self, *a, **k):
+        real(self, *a, **k)
+        created.append(self)
+
+    monkeypatch.setattr(u.UpdateController, '__init__', tracking)
+    yield
+    for ctl in created:
+        ctl.relaunch_pending = False
+
+
 @pytest.fixture(scope='module')
 def qapp():
     return QApplication.instance() or QApplication([])
@@ -652,10 +670,13 @@ def test_bedside_main_accepts_update_flag_and_retries_lock(monkeypatch):
     monkeypatch.setattr(bedside, 'instance_lock', lambda: None)
     retried = []
     from camera_monitor import updater
-    monkeypatch.setattr(updater, 'acquire_lock_after_update', lambda f, pids: retried.append(pids))
+    monkeypatch.setattr(updater, 'acquire_lock_after_update', lambda f, pids, **k: retried.append(pids))
+    shown = []
+    monkeypatch.setattr(updater, 'WaitNotice', lambda title: shown.append('open') or SimpleNamespace(
+        pump=lambda s: None, close=lambda: shown.append('close')))
     monkeypatch.setattr(bedside.QMessageBox, 'information', lambda *a, **k: None)
     assert bedside.main(['--after-update-wait-pid', '999999', '--after-update-wait-pid', '5', '--autostart']) == 0
-    assert retried == [[999999, 5]]
+    assert retried == [[999999, 5]] and shown == ['open', 'close']   # 等待期间有提示窗，结束后关闭
 
 
 def test_bedside_finish_close_has_no_lazy_history_import():
@@ -999,15 +1020,13 @@ def test_quit_timeout_before_cleanup_aborts_update_and_keeps_files(qapp, tmp_pat
     assert exe.read_bytes() == b'OLD'
 
 
-def test_quit_timeout_after_cleanup_started_forces_quit_and_still_relaunches(qapp, tmp_path, monkeypatch):
+def test_quit_timeout_after_cleanup_started_does_not_abort(qapp, tmp_path, monkeypatch):
     host = QuitHost(started=True)
     ctl, exe, new = staged(tmp_path, host, qapp=qapp)
     ctl._on_prepared(str(new), '', False)
-    quits = []
-    app = QApplication.instance()
-    monkeypatch.setattr(app, 'quit', lambda: quits.append(1))
+    monkeypatch.setattr(QApplication.instance(), 'exit', lambda code=0: None)   # 真正的退出见强制退出的真实事件循环测试
     ctl._quit_timed_out()
-    assert quits == [1] and ctl.relaunch_pending and host.resumed == 0   # 不放弃，继续退出并拉起
+    assert ctl.relaunch_pending and ctl.forced_exit and host.resumed == 0       # 不放弃，继续退出并拉起
     ctl.quit_timer.stop()
 
 
@@ -1018,7 +1037,7 @@ def test_hosts_close_every_toplevel_and_report_quit_state():
     import camera_monitor.app as camera
     for module in (bedside, camera):
         src = __import__('inspect').getsource(module._UpdateHost.quit_for_update)
-        assert 'topLevelWidgets' in src
+        assert 'close_other_windows' in src
     w = SimpleNamespace(quitting=True, closing=True)
     assert bedside._UpdateHost(w).quit_started() and camera._UpdateHost(w).quit_started()
     w = SimpleNamespace(quitting=False, closing=False)
@@ -1123,3 +1142,158 @@ def test_failure_dialog_offers_download_page_button(qapp, tmp_path):
 
 def test_unrelated_guard_session_flag_constant():
     assert u.STARTUP_FLAG == '--after-update-wait-pid'
+
+
+# ---------- 复核修复 ----------
+
+def test_rollback_keeps_new_version_when_original_cannot_be_restored(tmp_path):
+    target = tmp_path / 'B.exe'
+    old = tmp_path / 'B.exe.old-update'
+    target.write_bytes(b'NEW')
+    old.write_bytes(b'OLD')
+
+    def flaky(src, dst):
+        if Path(src).name == 'B.exe.old-update':
+            raise PermissionError('locked')       # 原程序放不回来
+        os.replace(src, dst)
+
+    assert u.rollback_swap(target, replace=flaky) is False
+    assert target.read_bytes() == b'NEW'          # 至少新版在原路径可用
+
+
+def test_finish_update_relaunches_new_when_rollback_cannot_restore_original(tmp_path):
+    exe = tmp_path / 'B.exe'
+    exe.write_bytes(b'OLD')
+    new = tmp_path / 'n.exe'
+    new.write_bytes(b'NEW')
+    calls = []
+
+    def popen(cmd, **kw):
+        calls.append(exe.read_bytes())
+        if len(calls) == 1:
+            raise OSError('x')
+
+    def replace(src, dst):
+        if Path(src).name == 'B.exe.old-update' and len(calls) == 1:
+            raise PermissionError('locked')
+        os.replace(src, dst)
+
+    ok, err = u.finish_update('win32', exe, new, popen=popen, replace=replace)
+    assert not ok and calls == [b'NEW', b'NEW']   # 总有一个程序再起来
+
+
+class RefusingWindow:
+    """真实的 QMainWindow，closeEvent 一律拒绝（模拟有播放器/忙线程拦着）。"""
+
+
+def make_refusing_window():
+    from PySide6.QtWidgets import QMainWindow
+
+    class W(QMainWindow):
+        def closeEvent(self, event):
+            event.ignore()
+
+    return W()
+
+
+def run_forced_timeout(qapp, tmp_path, monkeypatch, with_quit_guard):
+    from PySide6.QtCore import QEvent, QObject, QTimer
+    window = make_refusing_window()
+    window.show()
+    host = QuitHost(started=True)
+    ctl, exe, new = staged(tmp_path, host, qapp=qapp)
+    ctl._on_prepared(str(new), '', False)
+    qapp.processEvents()
+    finished, exits = [], []
+    monkeypatch.setattr(u, 'finish_update', lambda *a, **k: finished.append(a) or (True, ''))
+    monkeypatch.setattr(u, '_hard_exit', lambda code: exits.append(code))
+    guard = None
+    if with_quit_guard:
+        class Guard(QObject):
+            def eventFilter(self, watched, event):
+                return event.type() == QEvent.Type.Quit      # 吞掉 Quit，像床位监护的 QuitGuard
+        guard = Guard()
+        qapp.installEventFilter(guard)
+    QTimer.singleShot(0, ctl._quit_timed_out)
+    QTimer.singleShot(8000, lambda: qapp.exit(99))           # 兜底：兜底路径失效时 exec 以 99 返回
+    code = qapp.exec()
+    if guard is not None:
+        qapp.removeEventFilter(guard)
+    window.hide()
+    return code, finished, exits, ctl
+
+
+def test_forced_quit_reaches_about_to_quit_even_if_window_refuses_close(qapp, tmp_path, monkeypatch):
+    code, finished, exits, ctl = run_forced_timeout(qapp, tmp_path, monkeypatch, with_quit_guard=False)
+    assert code == 0 and len(finished) == 1 and exits == [0]
+    ctl.quit_timer.stop()
+
+
+def test_forced_quit_survives_quit_event_swallowing_filter(qapp, tmp_path, monkeypatch):
+    code, finished, exits, ctl = run_forced_timeout(qapp, tmp_path, monkeypatch, with_quit_guard=True)
+    assert code == 0 and len(finished) == 1 and exits == [0]
+    ctl.quit_timer.stop()
+
+
+def test_normal_finish_does_not_hard_exit(qapp, tmp_path, monkeypatch):
+    ctl, exe, new = staged(tmp_path, qapp=qapp)
+    ctl.relaunch_pending = True
+    exits = []
+    monkeypatch.setattr(u, 'finish_update', lambda *a, **k: (True, ''))
+    monkeypatch.setattr(u, '_hard_exit', lambda code: exits.append(code))
+    ctl._finish()
+    assert exits == []
+    ctl._close_dialog()
+
+
+def test_forced_timeout_logs_unfinished_state(qapp, tmp_path, monkeypatch, caplog):
+    import logging
+    host = QuitHost(started=True)
+    host.describe = lambda: 'decoders_running=2'
+    ctl, exe, new = staged(tmp_path, host, qapp=qapp)
+    ctl.relaunch_pending = True
+    monkeypatch.setattr(QApplication.instance(), 'exit', lambda code=0: None)
+    with caplog.at_level(logging.WARNING):
+        ctl._quit_timed_out()
+    assert 'decoders_running=2' in caplog.text and ctl.forced_exit
+    ctl.quit_timer.stop()
+    ctl._close_dialog()
+
+
+def test_abort_restores_closed_windows_and_reports_unrestorable(qapp, tmp_path):
+    from PySide6.QtWidgets import QWidget
+    main, extra = QWidget(), QWidget()
+    extra.show()
+    main.show()
+    closed = u.close_other_windows(main)
+    assert closed == [extra] and not extra.isVisible() and main.isVisible()
+    assert u.restore_windows(main, closed) == 0 and extra.isVisible() and main.isVisible()
+
+    class Dead:
+        def show(self):
+            raise RuntimeError('deleted')
+
+    assert u.restore_windows(main, [Dead(), extra]) == 1
+    main.hide()
+    assert u.restore_windows(main, []) == 0 and main.isVisible()      # 主窗口至少恢复可用
+    main.close()
+    extra.close()
+
+
+def test_abort_update_tells_user_when_windows_cannot_be_restored(qapp, tmp_path):
+    class H(QuitHost):
+        def resume_after_abort(self):
+            return 2
+
+    host = H(started=False)
+    ctl, exe, new = staged(tmp_path, host, qapp=qapp)
+    ctl._on_prepared(str(new), '', False)
+    ctl._quit_timed_out()
+    assert '更新未完成' in ctl.messages[-1][1] and '没能恢复' in ctl.messages[-1][1]
+
+
+def test_wait_notice_shows_pumps_and_closes(qapp):
+    notice = u.WaitNotice('床位监护')
+    assert notice.dialog.isVisible()
+    notice.pump(0.05)
+    notice.close()
