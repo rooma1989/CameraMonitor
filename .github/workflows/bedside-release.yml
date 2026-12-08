@@ -1,4 +1,4 @@
-name: Publish BedsideMonitor trial
+name: Publish BedsideMonitor release
 on:
   workflow_dispatch:
   push:
@@ -63,7 +63,7 @@ jobs:
           codesign --verify --deep --strict 'dist-bedside/Bedside Monitor.app'
           lipo 'dist-bedside/Bedside Monitor.app/Contents/MacOS/BedsideMonitor' -verify_arch arm64
           python packaging/smoke-windows-exe.py 'dist-bedside/Bedside Monitor.app/Contents/MacOS/BedsideMonitor'
-      - name: Prepare trial download with provenance
+      - name: Prepare download with provenance
         run: python packaging/prepare-bedside-release.py --target ${{ matrix.target }} --input dist-bedside --output release-files
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -107,4 +107,4 @@ jobs:
               lines.append(m['sha256'] + '  ' + m['file'])
           (folder / 'SHA256SUMS.txt').write_text('\n'.join(sorted(lines)) + '\n')
           PY
-          gh release create "$GITHUB_REF_NAME" release-files/* --verify-tag --prerelease --latest=false --title "BedsideMonitor $GITHUB_REF_NAME · 受控试用版" --notes-file packaging/bedside-release-notes.txt
+          gh release create "$GITHUB_REF_NAME" release-files/* --verify-tag --latest=false --title "床位监护 BedsideMonitor $GITHUB_REF_NAME · 正式版" --notes-file packaging/bedside-release-notes.txt

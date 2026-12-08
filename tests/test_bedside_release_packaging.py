@@ -42,5 +42,5 @@ class TrialPackagingTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), manifest['sha256'])
             with zipfile.ZipFile(archive) as zipped:
                 self.assertEqual({'BedsideMonitor.exe', '使用说明.txt', 'BUILD.txt', 'SHA256SUMS.txt'}, set(zipped.namelist()))
-                self.assertIn('受控试用版', zipped.read('使用说明.txt').decode('utf-8'))
+                self.assertIn('正式版', zipped.read('使用说明.txt').decode('utf-8'))
                 self.assertEqual(binary, zipped.read('BedsideMonitor.exe'))

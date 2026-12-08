@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory(prefix='bedside-release-') as folder:
         subprocess.run(['ditto', str(app), str(package / app.name)], check=True)
         binary = package / app.name / 'Contents/MacOS/BedsideMonitor'
     (package / '使用说明.txt').write_bytes((root / 'packaging/bedside-release-notes.txt').read_bytes())
-    (package / 'BUILD.txt').write_text(f'Product: BedsideMonitor\nVersion: {version}\nChannel: controlled trial\nCommit: {commit}\nTarget: {args.target}\nPhysical-device acceptance: pending\n', encoding='utf-8')
+    (package / 'BUILD.txt').write_text(f'Product: BedsideMonitor\nVersion: {version}\nChannel: release\nCommit: {commit}\nTarget: {args.target}\n', encoding='utf-8')
     binary_hash = hashlib.sha256(binary.read_bytes()).hexdigest()
     (package / 'SHA256SUMS.txt').write_text(f'{binary_hash}  {binary.relative_to(package).as_posix()}\n', encoding='utf-8')
     if args.target == 'Windows11-x64':
