@@ -455,3 +455,35 @@ class AlarmCardRebuildTests(UiFixture):
         now = self.cards()
         self.assertEqual(len(now), len(first))
         self.assertTrue(all(c not in first for c in now))
+
+
+class SettingsMenuToggleTests(UiFixture):
+    """设置菜单里的勾选项必须真正写入设置（PySide6 triggered 连 setChecked 会落到无参重载而失效）。"""
+
+    def menu_action(self, text):
+        return next(a for a in self.window.settings_menu.actions() if a.text() == text)
+
+    def test_start_fullscreen_menu_saves_both_ways(self):
+        self.base.login()
+        action = self.menu_action('启动时全屏')
+        action.trigger(); APP.processEvents()
+        self.assertTrue(self.window.auto_fullscreen.isChecked())
+        self.assertEqual(str(self.window.settings.value('start_fullscreen')).lower(), 'true')
+        action.trigger(); APP.processEvents()
+        self.assertFalse(self.window.auto_fullscreen.isChecked())
+        self.assertEqual(str(self.window.settings.value('start_fullscreen')).lower(), 'false')
+        self.assertFalse(action.isChecked())
+
+    def test_autostart_menu_reaches_checkbox(self):
+        self.base.login()
+        self.window.autostart = Mock()
+        self.window.autostart.enable.return_value = True
+        self.window.autostart.disable.return_value = True
+        action = self.menu_action('开机启动')
+        action.trigger(); APP.processEvents()
+        self.assertTrue(self.window.auto.isChecked())
+        self.window.autostart.enable.assert_called_once()
+        self.assertEqual(str(self.window.settings.value('autostart')).lower(), 'true')
+        action.trigger(); APP.processEvents()
+        self.assertFalse(self.window.auto.isChecked())
+        self.window.autostart.disable.assert_called_once()
