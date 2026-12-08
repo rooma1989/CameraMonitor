@@ -427,3 +427,31 @@ class SearchBoxTests(UiFixture):
             self.assertTrue(search.isClearButtonEnabled())
             button = search.findChildren(QToolButton)[-1]
             self.assertLessEqual(abs(button.geometry().center().y() - search.rect().center().y()), 1)
+
+
+class AlarmCardRebuildTests(UiFixture):
+    def cards(self):
+        lst = self.window.alarm_list
+        return [lst.itemWidget(lst.item(i)) for i in range(lst.count())]
+    def raise_alarm(self, record_id=1):
+        self.base.login(); self.c._claims([claim(id=8, claim_id=8, bed_id=11)])
+        self.c._alerts([{'bed_id': 11, 'call': {'show': True, 'record_id': record_id}}]); APP.processEvents()
+        return self.cards()
+    def test_identical_snapshots_keep_same_card_objects(self):
+        first = self.raise_alarm(); self.assertTrue(first)
+        self.window.alerts_changed(self.c.alerts); self.window.alerts_changed(self.c.alerts)
+        self.assertEqual(self.cards(), first)
+        self.assertEqual(self.window.alarm_count.text(), '1')
+    def test_changed_alarm_rebuilds_cards(self):
+        first = self.raise_alarm()
+        self.c._alerts([{'bed_id': 11, 'call': {'show': True, 'record_id': 1}, 'room_call': {'show': True, 'record_id': 3}}])
+        self.window.alerts_changed(self.c.alerts)
+        now = self.cards()
+        self.assertNotEqual(now, first)
+        self.assertTrue(all(c not in first for c in now))
+    def test_theme_switch_rebuilds_cards(self):
+        first = self.raise_alarm()
+        self.window.apply_theme('light' if self.window.theme == 'dark' else 'dark')
+        now = self.cards()
+        self.assertEqual(len(now), len(first))
+        self.assertTrue(all(c not in first for c in now))

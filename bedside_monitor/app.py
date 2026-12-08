@@ -534,6 +534,7 @@ class Tile(QFrame):
 
 
 class BedsideWindow(QMainWindow):
+    alarm_signature = None
     network_notice_text = ''   # 当前黄条若是网络失败提示，记下其文字，网络恢复时才收起
     shutdown_complete = Signal()
     space_paused_changed = Signal(bool)
@@ -1542,17 +1543,27 @@ class BedsideWindow(QMainWindow):
         self.wall.setMinimumHeight(rows * (240 if fill else tile_height) + max(0, rows - 1) * 8 + 24)
 
     def alerts_changed(self, snapshots):
-        self.alarm_list.clear()
-        keys, alarming_beds = set(), {}
-        c = colors(self.theme)
+        keys, alarming_beds, entries = set(), {}, []
         for bed_id, snapshot in snapshots.items():
             bed = next((b for b in self.controller.beds if int(b['bed_id']) == int(bed_id)), {'bed_id': bed_id})
             for alert in alert_entries(snapshot):
                 keys.add((bed_id, alert['key']))
                 alarming_beds[int(bed_id)] = alert['label']
-                frame = AlarmCard(alert['label'], title(bed), resident(bed),
-                    lambda _checked=False, bid=bed_id: self.open_alarm_bed(bid), self.theme)
-                self.alarm_list.add_card(bed_id, frame)
+                entries.append((bed_id, alert['key'], alert['label'], title(bed), resident(bed)))
+        # 内容和主题都没变时不重建卡片，避免新卡片尺寸未就绪的那一帧造成闪烁。
+        signature = (tuple(entries), self.theme)
+        if signature != self.alarm_signature:
+            self.alarm_signature = signature
+            self.alarm_list.setUpdatesEnabled(False)
+            try:
+                self.alarm_list.clear()
+                for bed_id, _key, label, bed_title, name in entries:
+                    frame = AlarmCard(label, bed_title, name,
+                        lambda _checked=False, bid=bed_id: self.open_alarm_bed(bid), self.theme)
+                    self.alarm_list.add_card(bed_id, frame)
+                self.alarm_list.fit_cards()
+            finally:
+                self.alarm_list.setUpdatesEnabled(True)
         self.alarm_count.setText(str(len(keys)))
         self.alarm_count.setObjectName('alarmBadge' if keys else 'badge')
         self.alarm_count.style().unpolish(self.alarm_count)
