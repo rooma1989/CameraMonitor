@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from PySide6.QtCore import QCoreApplication, QEvent, QSettings, Qt
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton, QToolButton
 from bedside_monitor.api import ApiError
 from bedside_monitor.app import BedsideWindow, Tile
 from bedside_monitor.state import SessionStore, unavailable
@@ -415,3 +415,15 @@ class NetworkNoticeTests(UiFixture):
         self.c._request('alerts', self.c.client.alerts, ('one',), 3)
         self.succeed('alerts')
         self.assertFalse(self.window.notice.isHidden())
+
+
+class SearchBoxTests(UiFixture):
+    def test_search_has_single_icon_action_and_clear_button_for_both_themes(self):
+        for theme in ('dark', 'light', 'dark'):
+            self.window.apply_theme(theme); APP.processEvents()
+            search = self.window.search
+            self.assertEqual(search.actions(), [self.window.search_action])
+            self.assertFalse(self.window.search_action.icon().isNull())
+            self.assertTrue(search.isClearButtonEnabled())
+            button = search.findChildren(QToolButton)[-1]
+            self.assertLessEqual(abs(button.geometry().center().y() - search.rect().center().y()), 1)

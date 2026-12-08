@@ -74,6 +74,8 @@ QPushButton#segmentButton:checked:disabled { background: %(bg-200)s; color: %(in
 QPushButton#chip { background: transparent; border: 1px solid %(line-strong)s; border-radius: 13px; padding: 2px 8px; font-size: 12px; }
 QPushButton#chip:checked { background: %(accent-soft)s; border-color: %(accent-soft)s; color: %(accent-ink)s; }
 QLineEdit { background: %(bg-200)s; border: 1px solid %(line-strong)s; border-radius: 6px; padding: 8px; selection-background-color: %(accent)s; color: %(ink)s; }
+QLineEdit#bedSearch { padding: 6px 8px 6px 6px; }
+QLineEdit#bedSearch QToolButton { background: transparent; border: none; padding: 0; min-height: 0; min-width: 0; }
 QListWidget { background: %(bg-100)s; border: none; outline: none; padding: 4px; }
 QListWidget::item { border-radius: 6px; padding: 10px 8px; }
 QListWidget::item:hover { background: %(bg-200)s; }
