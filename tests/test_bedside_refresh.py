@@ -9,7 +9,7 @@ from test_bedside_monitor import claim
 
 class WorkspaceRefreshTests(UiFixture):
     def test_single_bed_uses_canvas_after_multiple_beds_and_resize(self):
-        self.base.login()
+        self.login_and_play()
         self.c._claims([claim(), claim(id=8, claim_id=8, bed_id=11)])
         self.c._claims([claim(id=8, claim_id=8, bed_id=11, status=0, grant_state='released')])
         for width, height in ((1440,900),(1024,768)):
@@ -25,7 +25,7 @@ class WorkspaceRefreshTests(UiFixture):
         dark.setColor(QPalette.ColorRole.Text,QColor('#eeeeee'))
         APP.setPalette(dark)
         try:
-            self.base.login();menu=self.window.columns.menu();menu.setPalette(dark)
+            self.login_and_play();menu=self.window.columns.menu();menu.setPalette(dark)
             menu.popup(self.window.columns.mapToGlobal(self.window.columns.rect().bottomLeft()));APP.processEvents()
             image=menu.grab().toImage();row=menu.actionGeometry(menu.actions()[2])
             self.assertGreater(image.pixelColor(image.width()-6,row.center().y()).lightness(),200)
@@ -35,7 +35,7 @@ class WorkspaceRefreshTests(UiFixture):
         finally:APP.setPalette(old)
 
     def test_change_code_releases_and_clears_saved_login_without_restoring_old_code(self):
-        self.base.login();self.assertIsNotNone(self.base.store.load_session())
+        self.login_and_play();self.assertIsNotNone(self.base.store.load_session())
         self.assertIsNotNone(getattr(self.window,'change_code',None),'a visible code-switch action is required')
         self.assertEqual(self.window.change_code.text(),'更换授权码')
         with patch('bedside_monitor.app.QMessageBox.question',return_value=QMessageBox.StandardButton.Yes):

@@ -102,7 +102,7 @@ class WindowAttentionTests(unittest.TestCase):
         w.call_auto_action.trigger()
         self.send(snapshot(10, event()), snapshot(11, event('room_call', 2, 200)))
         self.assertEqual(w.focus_bed, 11)
-        self.assertTrue(w.tiles[7].isHidden()); self.assertFalse(w.tiles[8].isHidden())
+        self.assertFalse(w.tiles[7].isHidden()); self.assertFalse(w.tiles[8].isHidden())
         self.assertEqual(w.settings.value('columns'), '2')
         self.send(snapshot(10, event()), snapshot(11))
         self.assertEqual(w.focus_bed, 10)
@@ -198,9 +198,9 @@ class WindowAttentionTests(unittest.TestCase):
             w.apply_theme(theme)
             for width in (1024, 1280, 1920):
                 w.resize(width, 820); APP.processEvents(); w.relayout()
-                self.assertFalse(w.tiles[7].isHidden()); self.assertTrue(w.tiles[8].isHidden())
+                self.assertFalse(w.tiles[7].isHidden()); self.assertFalse(w.tiles[8].isHidden())
                 self.assertGreater(w.tiles[7].width(), 200)
-                self.assertFalse(any(b.isEnabled() for b in w.column_buttons.values()))
+                self.assertTrue(all(b.isEnabled() for b in w.column_buttons.values()))
         self.send(snapshot(10))
         self.assertTrue(all(b.isEnabled() for b in w.column_buttons.values()))
         self.assertEqual(w.columns.currentText(), '2')
@@ -219,6 +219,7 @@ class WindowAttentionTests(unittest.TestCase):
         w = self.window
         rows = [claim(id=7+i, claim_id=7+i, bed_id=10+i) for i in range(6)]
         self.controller._claims(rows, replace=True)
+        for tile in w.tiles.values(): tile.play_video()
         w.columns.setCurrentIndex(1); APP.processEvents(); w.relayout(); APP.processEvents()
         bar = w.scroll.verticalScrollBar()
         bar.setValue(300); self.assertEqual(bar.value(), 300)
@@ -499,5 +500,6 @@ class AutoListenTests(unittest.TestCase):
         self.controller._claims([claim(id=9, claim_id=9, bed_id=10), claim(id=8, claim_id=8, bed_id=11)], replace=True)
         APP.processEvents()
         self.assertEqual(w.manually_muted_cids, set())
-        w.toggle_listen(9); APP.processEvents()
+        self.assertFalse(w.tiles[9].want_video)
+        w.open_alarm_bed(10); APP.processEvents()
         self.assertTrue(w.tiles[9].want_audio)

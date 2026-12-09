@@ -262,10 +262,10 @@ class KeepPromptTests(unittest.TestCase):
         self.send(snapshot(10))
         self.assertTrue(self.t7.keep_timer.isActive())
 
-    def test_focus_layout_still_restores(self):
+    def test_alarm_keeps_other_videos_visible_and_end_prompt_still_works(self):
         w = self.window; w.call_auto_action.trigger()
         self.send(snapshot(10, event()))
-        self.assertEqual(w.focus_bed, 10); self.assertTrue(self.t8.isHidden())
+        self.assertEqual(w.focus_bed, 10); self.assertFalse(self.t8.isHidden())
         self.send(snapshot(10))
         self.assertIsNone(w.focus_bed); self.assertFalse(self.t8.isHidden())
         self.assertFalse(self.t7.keep_bar.isHidden())
@@ -1144,14 +1144,15 @@ class ReviewWindowTests(unittest.TestCase):
         w.call_auto_action.trigger()
         self.controller._alerts([snapshot(10, event())], replace=True); APP.processEvents()
         self.controller._alerts([snapshot(10), snapshot(11, event('call', 2, 200))], replace=True); APP.processEvents()
-        self.assertEqual(w.focus_bed, 11); self.assertTrue(t.isHidden())     # 10 号格子被放大布局隐藏
-        self.assertFalse(t.keep_bar.isHidden() and False)
+        self.assertEqual(w.focus_bed, 11); self.assertFalse(t.isHidden())
+        self.assertFalse(t.keep_bar.isHidden())
+        t.hide()   # 仅显式隐藏时暂停；报警本身不会再隐藏其他画面
         self.assertTrue(t.keep_timer.isActive())
         for _ in range(30):
             t.keep_tick()
         self.assertTrue(t.want_video, '不可见期间不能超时停止')
         self.assertEqual(t.keep_remaining, KEEP_SECONDS)
-        self.controller._alerts([snapshot(10), snapshot(11)], replace=True); APP.processEvents()
+        self.controller._alerts([snapshot(10), snapshot(11)], replace=True); self.window.relayout(); APP.processEvents()
         self.assertFalse(t.isHidden())
         for _ in range(KEEP_SECONDS - 1):
             t.keep_tick()

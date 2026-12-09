@@ -27,7 +27,8 @@ class AttentionPolicy:
             settings.setValue('attention/' + name, getattr(self, name))
         settings.setValue('attention/types', sorted(self.types))
 
-    def latest(self, snapshots, owned):
+    def events(self, snapshots, owned):
+        """返回全部符合自动播放设置的当前事件，不裁掉其他床位。"""
         candidates = []
         for bed_id, snapshot in snapshots.items():
             if bed_id not in owned or not isinstance(snapshot, dict):
@@ -46,6 +47,12 @@ class AttentionPolicy:
                 at, identity = raw.get('occurred_at'), raw.get('event_id')
                 if not eligible or type(at) is not int or at <= 0 or type(identity) is not int or identity <= 0:
                     continue
-                candidates.append(dict(bed_id=bed_id, key=(kind, identity, bed_id),
-                                       order=(at, identity, kind, bed_id)))
-        return max(candidates, key=lambda e: e['order']) if candidates else None
+                reason = ALARM_TYPES.get(alarm_type, '床带报警') if kind == 'bed_band' else (
+                    '卫生间呼叫' if kind == 'room_call' else '床头呼叫')
+                candidates.append(dict(bed_id=bed_id, key=(kind, identity, bed_id), type=alarm_type,
+                                       reason=reason, order=(at, identity, kind, bed_id)))
+        return sorted(candidates, key=lambda e: e['order'])
+
+    def latest(self, snapshots, owned):
+        candidates = self.events(snapshots, owned)
+        return candidates[-1] if candidates else None

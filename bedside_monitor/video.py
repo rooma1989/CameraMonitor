@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+import logging
 import av
 from PySide6.QtGui import QImage
 from PySide6.QtCore import Signal
@@ -14,6 +15,7 @@ from camera_monitor.live_edge import LiveEdge
 
 KEYFRAME_WAIT = 8.0    # 首帧出来之前，最多容忍多久的解码错误（从 GOP 中间接入）
 STALL_SECONDS = 3.0    # 出过帧之后，持续解码错误超过这么久就重连
+logger = logging.getLogger(__name__)
 
 
 def live_options(listen=False):
@@ -96,10 +98,13 @@ class BedsideDecoder(Decoder):
         try:
             while not self.cancel.is_set():
                 auth_failed = False
+                resync = opened = False
+                recovery_text = '画面暂时中断，正在重新连接…'
                 edge.resynced()
                 try:
                     self.pcm.clear()
                     with av.open(self._url, options=live_options(self.listen), timeout=(3.0, 2.5)) as source:
+                        opened = True
                         if not source.streams.video:
                             with self._lock:
                                 self._frame = None
@@ -141,8 +146,13 @@ class BedsideDecoder(Decoder):
                     with self._lock:
                         self._frame = None
                     self.error.emit('视频授权正在更新，请稍候重试。')
-                except Exception:
+                except Exception as failure:
                     # FFmpeg 异常中可能含带密码URL，绝不向界面或日志透传。
+                    code = getattr(failure, 'errno', None)
+                    logger.warning('视频连接异常：type=%s errno=%s opened=%s listen=%s',
+                                   type(failure).__name__, code if isinstance(code, int) else None, opened, self.listen)
+                    if not opened:
+                        recovery_text = '无法连接床旁屏视频服务，请检查局域网与设备视频状态，正在重试…'
                     if self.listen:
                         self.audio_state.emit('unavailable')
                 if self.cancel.is_set() or auth_failed:
@@ -154,7 +164,7 @@ class BedsideDecoder(Decoder):
                 self.audio_state.emit('interrupted')
                 with self._lock:
                     self._frame = None
-                self.recovering.emit('画面暂时中断，正在重新连接…')
+                self.recovering.emit(recovery_text)
                 if self.cancel.wait(3):
                     return
         finally:

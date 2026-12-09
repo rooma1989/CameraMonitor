@@ -43,7 +43,7 @@ class Output(QObject):
 
 class UiAudioReviewTests(UiFixture):
     def arm(self):
-        self.base.login();self.window.toggle_listen(7)
+        self.login_and_play();self.window.toggle_listen(7)
         for _ in range(3):APP.processEvents()
         tile=self.window.tiles[7];tile.decoder.pcm=PcmBuffer();tile.decoder.pcm.push(b'\x34\x12'*320)
         return tile
@@ -72,7 +72,7 @@ class UiAudioReviewTests(UiFixture):
             def start(self):self.stateChanged.emit(QtAudio.State.StoppedState);return self.io
             def error(self):return QtAudio.Error.OpenError
             def reset(self):pass
-        self.base.login();self.window.tiles[7].decoder_factory=Decoder
+        self.login_and_play();self.window.tiles[7].decoder_factory=Decoder
         with patch('bedside_monitor.audio.QMediaDevices.defaultAudioOutput',return_value=Device()),patch('bedside_monitor.audio.QAudioSink',BrokenSink):
             self.window.toggle_listen(7)
             for _ in range(5):APP.processEvents()
@@ -81,8 +81,9 @@ class UiAudioReviewTests(UiFixture):
             for d in created:d.cancel.set()
         self.assertFalse(self.window.tiles[7].want_audio)
     def test_auto_ties_choose_fewer_scrolling_rows(self):
-        self.base.login();self.c._claims([claim(status=0,grant_state='released')])
+        self.login_and_play();self.c._claims([claim(status=0,grant_state='released')])
         self.c._claims([claim(id=100+i,claim_id=100+i,bed_id=100+i) for i in range(12)])
+        for tile in self.window.tiles.values(): tile.play_video()
         self.window.resize(1440,900)
         for _ in range(3):APP.processEvents()
         rows=max(self.window.grid.getItemPosition(i)[0] for i in range(self.window.grid.count()))+1

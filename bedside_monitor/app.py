@@ -121,7 +121,8 @@ class Tile(QFrame):
         self.claim = {}
         self.active_url = ''
         self.restart_pending = False
-        self.want_video = True
+        self.want_video = False
+        self.playback_source = ''
         self.want_audio = False
         self.audio_live = False
         self.audio_notice = ''
@@ -189,6 +190,10 @@ class Tile(QFrame):
         self.status = label('等待授权', 'muted')
         self.status.setWordWrap(True)
         self.status.setStyleSheet('font-size: 12px;')
+        self.source_label = label('', 'muted')
+        self.source_label.setWordWrap(True)
+        self.source_label.setStyleSheet('font-size: 12px;')
+        foot.addWidget(self.source_label)
         foot.addWidget(self.status)
         controls = QHBoxLayout()
         controls.setSpacing(8)
@@ -453,7 +458,7 @@ class Tile(QFrame):
             self.cancel_keep_prompt()
             return
         if self.isHidden():
-            # 报警放大时本格不可见：暂停倒计时，重新可见后再从头开始。
+            # 卡片被显式隐藏时暂停倒计时，重新可见后再从头开始。
             self.keep_remaining = KEEP_SECONDS
             self.keep_label.setText(self.keep_text())
             return
@@ -473,17 +478,32 @@ class Tile(QFrame):
         self.keep_bar.hide()
 
     def toggle_video(self):
-        self.cancel_keep_prompt()
         if self.want_video:
-            self.want_audio = False
-            self.listen_button.setText('收听')
-        self.want_video = not self.want_video
+            self.stop_video()
+        else:
+            self.play_video()
+
+    def play_video(self, source='manual', reason=''):
+        if self.retiring:
+            return
+        was_playing = self.want_video
+        self.cancel_keep_prompt()
+        if source == 'manual' or not was_playing or self.playback_source == 'alarm':
+            self.playback_source = source
+            self.source_label.setText('手动播放' if source == 'manual' else '报警自动播放 · ' + reason)
+        self.want_video = True
         self.set_claim(self.claim, next((b for b in self.controller.beds if int(b['bed_id']) == int(self.claim['bed_id'])), {}))
         self.playback_changed.emit()
 
     def stop_video(self):
+        self.cancel_keep_prompt()
         if self.want_video:
-            self.toggle_video()
+            self.want_video = self.want_audio = False
+            self.playback_source = ''
+            self.source_label.clear()
+            self.listen_button.setText('收听')
+            self.set_claim(self.claim, next((b for b in self.controller.beds if int(b['bed_id']) == int(self.claim['bed_id'])), {}))
+            self.playback_changed.emit()
         else:
             self.stop_decoder()
 
@@ -546,9 +566,12 @@ class BedsideWindow(QMainWindow):
         self.decoder_factory = decoder_factory
         self.tiles, self.retired_tiles = {}, []
         self.attention = AttentionPolicy(settings)
+        # 这些旧字段只保留自动收听目标，不再决定网格的可见性或列数。
         self.focus_bed = None
         self.focus_event_key = None
         self.manual_focus_bed = None
+        self.seen_auto_events = {}
+        self.applying_alarm_batch = False
         self.selected_bed = None
         self.audio_policy_key = None
         # 手动静音按床（cid）记住：只在用户对该床点“收听”或该床被释放时清除
@@ -638,9 +661,9 @@ class BedsideWindow(QMainWindow):
         self.auto_fullscreen.toggled.connect(self.fullscreen_action.setChecked)
         self.settings_menu.addAction('全屏密码…', self.password_settings)
         self.settings_menu.addSeparator()
-        self.call_auto_action = self.attention_action('呼叫时自动放大', 'call_auto')
-        self.sleep_auto_action = self.attention_action('床带报警时自动放大', 'sleep_auto')
-        alarm_types = self.settings_menu.addMenu('自动放大的床带报警类型')
+        self.call_auto_action = self.attention_action('呼叫时自动播放视频', 'call_auto')
+        self.sleep_auto_action = self.attention_action('床带报警时自动播放视频', 'sleep_auto')
+        alarm_types = self.settings_menu.addMenu('自动播放视频的床带报警类型')
         self.alarm_type_actions = {}
         for key, text in ALARM_TYPES.items():
             action = alarm_types.addAction(text)
@@ -848,9 +871,15 @@ class BedsideWindow(QMainWindow):
         bulk.addWidget(self.claim_all_button)
         bulk.addWidget(self.cancel_all_button)
         side.addLayout(bulk)
+        self.play_selected_button = QPushButton('播放选中床位')
+        self.play_selected_button.setToolTip('选择本站已认领床位后播放；也可双击床位。勾选认领不会播放。')
+        self.play_selected_button.setEnabled(False)
+        self.play_selected_button.clicked.connect(self.play_selected_bed)
+        side.addWidget(self.play_selected_button)
         self.bed_list = QListWidget()
         self.bed_list.setItemDelegate(BedListDelegate(self.avatar_cache, lambda: self.theme, self.bed_list))
         self.bed_list.currentItemChanged.connect(self.selection_changed)
+        self.bed_list.itemDoubleClicked.connect(self.play_bed_item)
         self.bed_list.itemChanged.connect(self.bed_checked)
         side.addWidget(self.bed_list, 1)
         layout.addWidget(sidebar)
@@ -1083,6 +1112,8 @@ class BedsideWindow(QMainWindow):
         self.login_button.setText('正在连接…' if busy else '登录工作站')
 
     def session_changed(self, profile):
+        if profile is None:
+            self.seen_auto_events.clear()
         self.avatar_cache.clear()
         self.pages.setCurrentIndex(1 if profile is not None else 0)
         if profile is not None:
@@ -1127,7 +1158,8 @@ class BedsideWindow(QMainWindow):
         self.network_notice_text = ''
 
     def connection_changed(self, online):
-        self.connection.setText('● 实时连接' if online else '● 重连中…' if self.controller.logged_in else '● 请重新登录')
+        self.connection.setText('● 报警已连接' if online else '● 报警重连中…' if self.controller.logged_in else '● 请重新登录')
+        self.connection.setToolTip('此状态表示报警服务连接；视频是否接通请查看各床位画面。')
         self.connection.setProperty('online', bool(online))
         self.connection.style().unpolish(self.connection)
         self.connection.style().polish(self.connection)
@@ -1203,15 +1235,31 @@ class BedsideWindow(QMainWindow):
         self.claim_all_button.setEnabled(any(self.bed_state(b) == 'free' and int(b['bed_id']) not in flight
                                              for b in self.controller.beds))
         self.cancel_all_button.setEnabled(bool(self.controller.claims) and 'release' not in flight.values())
+        self.update_play_button()
 
     def repaint_beds(self, _url):
         if not self.quitting:
             self.bed_list.viewport().update()
 
     def selection_changed(self, current, previous=None, *, from_user=True):
+        self.update_play_button()
         bed = current.data(Qt.ItemDataRole.UserRole) if current else None
         if bed and from_user:
             self.select_bed(int(bed['bed_id']))
+
+    def update_play_button(self):
+        item = self.bed_list.currentItem()
+        bed = item.data(Qt.ItemDataRole.UserRole) if item else None
+        owned = {int(c['bed_id']) for c in self.controller.claims.values()}
+        self.play_selected_button.setEnabled(bool(bed and int(bed['bed_id']) in owned))
+
+    def play_selected_bed(self):
+        self.play_bed_item(self.bed_list.currentItem())
+
+    def play_bed_item(self, item):
+        bed = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if bed:
+            self.open_alarm_bed(int(bed['bed_id']))
 
     def claims_changed(self, claims):
         for cid in list(self.tiles):
@@ -1230,11 +1278,10 @@ class BedsideWindow(QMainWindow):
                 self.tiles[cid].listen_requested.connect(self.toggle_listen)
                 self.tiles[cid].selected.connect(self.select_bed)
                 self.tiles[cid].playback_changed.connect(self.follow_audio)
+                self.tiles[cid].playback_changed.connect(self.relayout)
             bed = next((b for b in self.controller.beds if int(b['bed_id']) == int(claim['bed_id'])), {})
             self.tiles[cid].set_claim(claim, bed)
         self.summary.setText(f'我的监护 · {len(claims)}')
-        self.empty.setVisible(not claims)
-        self.scroll.setVisible(bool(claims))
         self.relayout()
         self.render_beds()
         self.alerts_changed(self.controller.alerts)
@@ -1373,9 +1420,13 @@ class BedsideWindow(QMainWindow):
         return action
 
     def set_attention(self, name, checked):
+        was_enabled = getattr(self.attention, name)
         setattr(self.attention, name, checked)
+        if checked and not was_enabled and name in ('call_auto', 'sleep_auto'):
+            kinds = ('call', 'room_call') if name == 'call_auto' else ('bed_band',)
+            self.seen_auto_events = {k: v for k, v in self.seen_auto_events.items() if k[0] not in kinds}
         if name == 'sleep_auto' and checked and not self.attention.types:
-            # 打开床带报警自动放大时一个类型都没选：默认全选，否则开了也不会放大
+            # 打开床带自动播放时没有选择类型，默认全选。
             self.attention.types = set(ALARM_TYPES)
         self.attention.save(self.settings)
         self.sync_attention_actions()
@@ -1387,6 +1438,10 @@ class BedsideWindow(QMainWindow):
         self.update_attention()
 
     def set_alarm_type(self, key, checked):
+        if checked:
+            was_enabled = self.attention.sleep_auto
+            self.seen_auto_events = {k: v for k, v in self.seen_auto_events.items()
+                                     if k[0] != 'bed_band' or (was_enabled and v != key)}
         if checked:
             self.attention.types.add(key)
         else:
@@ -1419,7 +1474,7 @@ class BedsideWindow(QMainWindow):
         self.follow_audio()
 
     def audio_target_key(self):
-        # 优先级：报警自动放大的床 > 手动点选的床 > 第一床（画面显示顺序的第一个）。
+        # 优先级：最新符合自动播放的报警床 > 手动点选床 > 第一张正在播放的床。
         # 只收听能播放的床；目标床断开、停止画面或释放时顺延到下一个符合条件的床。
         def playable(tile):
             return tile.want_video and bool(tile.active_url) and not tile.retiring
@@ -1434,7 +1489,7 @@ class BedsideWindow(QMainWindow):
         return (tile.cid, tile.active_url, tile.want_video) if tile else (None, '', False)
 
     def follow_audio(self):
-        if not self.attention.default_audio or self.quitting or self.session_ending:
+        if self.applying_alarm_batch or not self.attention.default_audio or self.quitting or self.session_ending:
             return
         key = self.audio_target_key()
         if key == self.audio_policy_key:
@@ -1451,30 +1506,34 @@ class BedsideWindow(QMainWindow):
         owned = {int(t.claim['bed_id']) for t in self.tiles.values()}
         if self.selected_bed not in owned:
             self.selected_bed = None
-        latest = self.attention.latest(self.controller.alerts, owned)
+        events = self.attention.events(self.controller.alerts, owned)
+        fresh = [e for e in events if e['key'] not in self.seen_auto_events]
+        # 本次登录会话保留已处理身份，旧报警重新出现也不撤销用户的停止。
+        self.seen_auto_events.update((e['key'], e['type']) for e in events)
+        latest = events[-1] if events else None
         key = latest['key'] if latest else None
         if key != self.focus_event_key or key is None or self.manual_focus_bed not in owned:
             self.manual_focus_bed = None
         self.focus_event_key = key
         new_focus = self.manual_focus_bed if self.manual_focus_bed is not None else latest['bed_id'] if latest else None
         previous = self.focus_bed
-        if new_focus != previous:
-            if previous is None:
-                self.saved_scroll = self.scroll.verticalScrollBar().value()
-            self.focus_bed = new_focus
-            if new_focus is not None:
+        self.focus_bed = new_focus
+        # 同一批报警先确定收听目标，再接通全部视频，最后统一更新音频和布局。
+        self.applying_alarm_batch = True
+        try:
+            for event in fresh:
                 for tile in self.tiles.values():
-                    if int(tile.claim['bed_id']) == new_focus and not tile.want_video:
-                        tile.toggle_video()
+                    if (int(tile.claim['bed_id']) == event['bed_id']
+                            and (not tile.want_video or tile.playback_source == 'alarm')):
+                        tile.play_video('alarm', event['reason'])
+        finally:
+            self.applying_alarm_batch = False
+        if fresh or new_focus != previous:
             self.relayout()
-            if new_focus is None:
-                QTimer.singleShot(0, self.restore_attention_scroll)
         enabled = self.attention.call_auto or self.attention.sleep_auto
         legacy = enabled and any('focus_events' not in row for row in self.controller.alerts.values())
-        self.focus_hint.setText('后台尚未提供自动放大所需的报警信息，请更新后台；报警和手动查看仍可使用。'
-            if legacy else '正在查看所选报警画面，新报警到来时自动切换。' if self.manual_focus_bed is not None
-            else '报警画面自动放大中，报警全部解除后恢复原布局。')
-        self.focus_hint.setVisible(legacy or self.focus_bed is not None)
+        self.focus_hint.setText('后台尚未提供自动播放所需的报警信息，请更新后台；报警和手动查看仍可使用。')
+        self.focus_hint.setVisible(legacy)
         self.follow_audio()
 
     def restore_attention_scroll(self):
@@ -1491,13 +1550,17 @@ class BedsideWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def relayout(self, *_):
-        visible = [t for t in self.tiles.values() if self.focus_bed is None or int(t.claim['bed_id']) == self.focus_bed]
+        if self.applying_alarm_batch:
+            return
+        visible = [t for t in self.tiles.values() if t.want_video and not t.retiring]
+        self.empty.setText('从左侧认领床位' if not self.tiles else '尚未播放视频\n选择左侧床位后点击“播放选中床位”，或等待已开启自动播放的报警。')
+        self.empty.setVisible(not visible)
+        self.scroll.setVisible(bool(visible))
         for tile in self.tiles.values():
             self.grid.removeWidget(tile)
             tile.setVisible(tile in visible)
         count = len(visible)
         choice = self.columns.currentText() or '自动'
-        focused = self.focus_bed is not None
         self.settings.setValue('columns', choice)
         if choice == '自动':
             width, height = self.scroll.viewport().width(), self.scroll.viewport().height()
@@ -1511,23 +1574,24 @@ class BedsideWindow(QMainWindow):
             columns = max(range(1, min(4, count) + 1), key=usable_area) if count else 1
         else:
             # 手动列数不受画面数限制：画面少于列数时靠左上排列，剩余格子留空。
-            columns = 1 if focused else int(choice)   # 报警放大时只有一个画面，必须一列铺满
+            columns = int(choice)
         # 自动模式不高亮任何数字；手动模式只反映护工自己的选择。
         for n, button in self.column_buttons.items():
             button.setChecked(choice != '自动' and n == int(choice))
-            button.setEnabled(not focused)
-            button.setToolTip('报警放大中，暂不能调整每行数量' if focused else f'每行 {n} 个画面')
-        self.auto_layout_action.setEnabled(not focused)
+            button.setEnabled(True)
+            button.setToolTip(f'每行 {n} 个画面')
+        self.auto_layout_action.setEnabled(True)
         self.auto_layout_action.setChecked(choice == '自动')
-        self.auto_layout_action.setToolTip('报警放大中，暂不能调整布局' if focused else '')
-        fill = count == 1 and (choice == '自动' or focused)
+        self.auto_layout_action.setToolTip('按当前播放数量和窗口大小排列画面')
+        fill = count == 1 and choice == '自动'
         rows = (count + columns - 1) // columns
         for row in range(self.grid.rowCount()):
             self.grid.setRowStretch(row, 0)
         for column in range(self.grid.columnCount()):
             self.grid.setColumnStretch(column, 0)
         tile_width = max(1, (self.scroll.viewport().width() - 24 - (columns - 1) * 8) / columns)
-        tile_height = round((tile_width - 2) * 9 / 16) + 2
+        # 窄的四列卡片也要为来源、操作条之间保留可见的视频区域。
+        tile_height = max(160, round((tile_width - 2) * 9 / 16) + 2)
         self.grid.setAlignment(Qt.AlignmentFlag(0) if fill else Qt.AlignmentFlag.AlignTop)
         for index, tile in enumerate(visible):
             self.grid.addWidget(tile, index // columns, index % columns)
@@ -1575,10 +1639,6 @@ class BedsideWindow(QMainWindow):
         self.alert_keys = keys
         for tile in self.tiles.values():
             bid = int(tile.claim['bed_id'])
-            if (bid in alarming_beds and not tile.property('alarm') and not tile.want_video
-                    and self.attention.latest({bid: snapshots.get(bid, {})}, {bid}) is not None):
-                # 自动恢复播放与自动放大共用开关和类型过滤，报警提示仍独立保留。
-                tile.toggle_video()
             tile.set_alarm(bid in alarming_beds, alarming_beds.get(bid, ''))
         self.update_attention()
 
@@ -1593,8 +1653,7 @@ class BedsideWindow(QMainWindow):
                 if self.focus_bed is not None and self.focus_bed != bed_id:
                     self.manual_focus_bed = bed_id
                     self.update_attention()
-                if not tile.want_video:
-                    tile.toggle_video()
+                tile.play_video()
                 self.scroll.ensureWidgetVisible(tile)
                 tile.setStyleSheet('QFrame#card { border: 2px solid ' + colors(self.theme)['accent-ink'] + '; border-radius: 10px; }')
                 tile.highlight_timer.start()

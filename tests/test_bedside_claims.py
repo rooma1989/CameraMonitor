@@ -282,7 +282,7 @@ class ReclaimTests(MemoryFixture):
 class WindowClaimTests(UiFixture):
     def setUp(self):
         super().setUp()
-        self.base.login()
+        self.login_and_play()
         self.c.beds = [bed(10, 'mine'), bed(11), bed(12), bed(13, 'other')]
         self.window.render_beds()
 
@@ -393,7 +393,7 @@ class WindowClaimTests(UiFixture):
 class ColumnTests(UiFixture):
     def setUp(self):
         super().setUp()
-        self.base.login()
+        self.login_and_play()
         self.window.resize(1440, 820)
         self.settle()
 
@@ -432,24 +432,26 @@ class ColumnTests(UiFixture):
         self.assertTrue(action.isChecked())
         self.assertEqual(self.window.columns.currentText(), '自动')
 
-    def test_manual_columns_with_alarm_focus_still_fill_one_column(self):
+    def test_manual_columns_are_not_overridden_by_alarm_audio_target(self):
         self.c._claims([claim(id=8, claim_id=8, bed_id=11)])
+        self.window.open_alarm_bed(11)
         self.window.column_buttons[3].click(); self.settle()
         before = self.window.tiles[7].width()
         self.window.focus_bed = 10; self.window.relayout(); self.settle()
-        self.assertGreater(self.window.tiles[7].width(), before * 2.5)
+        self.assertAlmostEqual(self.window.tiles[7].width(), before, delta=3)
+        self.assertFalse(self.window.tiles[8].isHidden())
         self.assertGreater(self.window.tiles[7].height(), self.window.tiles[7].width() * 0.4)
         self.assertTrue(self.window.column_buttons[3].isChecked(), 'the user choice is kept for after the alarm')
         self.window.focus_bed = None; self.window.relayout(); self.settle()
         self.assertAlmostEqual(self.window.tiles[7].width(), before, delta=3)
 
-    def test_alarm_focus_disables_buttons_with_reason(self):
+    def test_alarm_audio_target_keeps_column_buttons_usable(self):
         self.window.call_auto_action.trigger()
         self.c._alerts([{'bed_id': 10, 'call': {'show': True, 'record_id': 1},
                          'focus_events': [{'key': 'call:1', 'kind': 'call', 'started_at': 1}]}])
         self.window.focus_bed = 10; self.window.relayout()
         button = self.window.column_buttons[2]
-        self.assertFalse(button.isEnabled())
-        self.assertIn('报警放大中', button.toolTip())
+        self.assertTrue(button.isEnabled())
+        self.assertIn('每行', button.toolTip())
         self.window.focus_bed = None; self.window.relayout()
         self.assertTrue(button.isEnabled())

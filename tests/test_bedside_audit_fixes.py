@@ -97,6 +97,12 @@ class UiFixture(unittest.TestCase):
         self.c = self.base.c
         self.window = BedsideWindow(self.c, self.base.settings, decoder_factory=PreviewDecoder)
         self.window.show(); APP.processEvents(); self.addCleanup(self.cleanup)
+    def login_and_play(self):
+        """既有画面/音频测试显式打开认领床位；启动规则由按需播放专项覆盖。"""
+        self.base.login()
+        for tile in self.window.tiles.values(): tile.play_video()
+        APP.processEvents()
+
     def cleanup(self):
         for tile in self.window.tiles.values():
             tile.want_video = False; tile.active_url = ''; tile.stop_decoder()
@@ -104,7 +110,7 @@ class UiFixture(unittest.TestCase):
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete); APP.processEvents()
 class AuditUiTests(UiFixture):
     def test_heartbeat_does_not_overwrite_reconnecting_decoder_status(self):
-        self.base.login(); tile = self.window.tiles[7]
+        self.login_and_play(); tile = self.window.tiles[7]
         tile.recovering('画面中断，正在重新连接…')
         self.c._claims([claim()])
         self.assertIn('重新连接', tile.status.text())
@@ -117,14 +123,14 @@ class AuditUiTests(UiFixture):
             self.assertNotIn('实时画面', tile.status.text()); self.assertIsNone(tile.decoder)
             tile.render_timer.stop(); tile.deleteLater()
     def test_released_claim_has_persistent_prominent_reason(self):
-        self.base.login(); self.c._claims([claim(status=0, grant_state='released')]); APP.processEvents()
+        self.login_and_play(); self.c._claims([claim(status=0, grant_state='released')]); APP.processEvents()
         self.assertNotIn(7, self.window.tiles)
         self.assertFalse(self.window.claim_notice.isHidden())
         self.assertIn('释放', self.window.claim_notice.text())
         self.window.show_notice('其他临时消息')
         self.assertIn('释放', self.window.claim_notice.text())
     def test_new_alarm_stays_in_list_and_opens_correct_bed_without_popup(self):
-        self.base.login(); self.c._claims([claim(id=8, claim_id=8, bed_id=11)])
+        self.login_and_play(); self.c._claims([claim(id=8, claim_id=8, bed_id=11)])
         self.c._alerts([{'bed_id': 10, 'call': {'show': True, 'record_id': 1}}])
         self.c._alerts([{'bed_id': 11, 'call': {'show': True, 'record_id': 2}}])
         APP.processEvents()
@@ -135,7 +141,7 @@ class AuditUiTests(UiFixture):
         self.window.open_alarm(item)
         self.assertTrue(tile.want_video, 'right-hand alarm must open its bed')
     def test_highlight_expires_and_retired_widget_reference_is_removed(self):
-        self.base.login(); tile = self.window.tiles[7]
+        self.login_and_play(); tile = self.window.tiles[7]
         self.window.open_alarm_bed(10)
         self.assertTrue(tile.styleSheet())
         self.assertTrue(tile.highlight_timer.isActive())
@@ -146,7 +152,7 @@ class AuditUiTests(UiFixture):
     def test_system_session_end_does_not_prompt_fullscreen_password(self):
         from bedside_monitor.app import allow_session_quit
         from test_session_quit import FakeApp
-        self.base.login(); self.window.showFullScreen(); fake = FakeApp()
+        self.login_and_play(); self.window.showFullScreen(); fake = FakeApp()
         allow_session_quit(fake, self.window)
         with patch('bedside_monitor.app.request_unlock', side_effect=AssertionError('must not block shutdown')):
             fake.commitDataRequest.emit(None)
@@ -225,20 +231,20 @@ class DecoderAuditTests(unittest.TestCase):
 
 class LifecycleAuditTests(UiFixture):
     def test_relogin_does_not_keep_green_realtime_connection_label(self):
-        self.base.login(); self.window.connection_changed(True)
+        self.login_and_play(); self.window.connection_changed(True)
         self.c._denied('INVALID_TOKEN')
         self.assertNotIn('● 实时连接', self.window.connection.text())
         self.assertIn('登录', self.window.connection.text())
 
     def test_old_decoder_frames_and_ready_cannot_cross_credential_rotation(self):
-        self.base.login(); tile = self.window.tiles[7]; old = tile.decoder
+        self.login_and_play(); tile = self.window.tiles[7]; old = tile.decoder
         self.c._claims([claim(revision='b' * 32, password='NewP1234NewP5678')])
         old.ready.emit('OLD LIVE')
         tile.render()
         self.assertNotEqual(tile.status.text(), 'OLD LIVE')
         self.assertIsNone(tile.surface._image)
     def test_unknown_grant_after_valid_claim_does_not_keep_merged_password_playing(self):
-        self.base.login(); row = claim(); row.pop('grant_state')
+        self.login_and_play(); row = claim(); row.pop('grant_state')
         self.c._claims([row]); APP.processEvents()
         self.assertFalse(self.window.tiles[7].active_url)
 
@@ -377,7 +383,7 @@ NETWORK_TEXT = '无法连接机构服务，正在尝试恢复，请检查网络�
 
 class NetworkNoticeTests(UiFixture):
     def fail_network(self, kind='alerts'):
-        self.base.login()
+        self.login_and_play()
         self.c._request(kind, self.c.client.alerts, ('one',), 3)
         self.worker_fail(kind)
     def worker_fail(self, kind, error=None):
@@ -408,7 +414,7 @@ class NetworkNoticeTests(UiFixture):
         self.assertFalse(self.window.notice.isHidden())
         self.assertIn('释放确认', self.window.notice.text())
     def test_non_network_failure_is_not_tracked_as_network(self):
-        self.base.login()
+        self.login_and_play()
         self.c._request('alerts', self.c.client.alerts, ('one',), 3)
         self.worker_fail('alerts', ApiError(message='机构服务返回异常，请稍后重试。'))
         self.assertFalse(self.window.notice.isHidden())
@@ -434,7 +440,7 @@ class AlarmCardRebuildTests(UiFixture):
         lst = self.window.alarm_list
         return [lst.itemWidget(lst.item(i)) for i in range(lst.count())]
     def raise_alarm(self, record_id=1):
-        self.base.login(); self.c._claims([claim(id=8, claim_id=8, bed_id=11)])
+        self.login_and_play(); self.c._claims([claim(id=8, claim_id=8, bed_id=11)])
         self.c._alerts([{'bed_id': 11, 'call': {'show': True, 'record_id': record_id}}]); APP.processEvents()
         return self.cards()
     def test_identical_snapshots_keep_same_card_objects(self):
@@ -464,7 +470,7 @@ class SettingsMenuToggleTests(UiFixture):
         return next(a for a in self.window.settings_menu.actions() if a.text() == text)
 
     def test_start_fullscreen_menu_saves_both_ways(self):
-        self.base.login()
+        self.login_and_play()
         action = self.menu_action('启动时全屏')
         action.trigger(); APP.processEvents()
         self.assertTrue(self.window.auto_fullscreen.isChecked())
@@ -475,7 +481,7 @@ class SettingsMenuToggleTests(UiFixture):
         self.assertFalse(action.isChecked())
 
     def test_autostart_menu_reaches_checkbox(self):
-        self.base.login()
+        self.login_and_play()
         self.window.autostart = Mock()
         self.window.autostart.enable.return_value = True
         self.window.autostart.disable.return_value = True

@@ -10,7 +10,7 @@ class DesignTests(UiFixture):
             APP.processEvents()
 
     def test_theme_and_settings_move_low_frequency_controls_off_topbar(self):
-        self.base.login()
+        self.login_and_play()
         self.assertEqual(self.window.theme, 'dark')
         self.assertEqual(self.window.top.height(), 56)
         self.assertFalse(self.window.auto.isVisible())
@@ -25,8 +25,9 @@ class DesignTests(UiFixture):
         self.assertIn('#0b0f14', self.window.styleSheet())
 
     def test_segments_reflow_without_dropdown_and_keep_single_bed_large(self):
-        self.base.login()
+        self.login_and_play()
         self.c._claims([claim(id=8, claim_id=8, bed_id=11)])
+        self.window.open_alarm_bed(11)
         self.window.column_buttons[1].click()
         self.settle()
         self.assertEqual(self.window.columns.currentText(), '1')
@@ -37,7 +38,7 @@ class DesignTests(UiFixture):
         self.assertTrue(self.window.column_buttons[2].isChecked())
 
     def test_narrow_alarm_drawer_is_manual_and_does_not_steal_video_space(self):
-        self.base.login()
+        self.login_and_play()
         self.window.resize(1100, 760)
         self.settle()
         self.assertFalse(self.window.alarm_panel.isVisible())
@@ -56,7 +57,7 @@ class DesignTests(UiFixture):
         self.assertTrue(self.window.alarm_panel.isVisible())
 
     def test_checkbox_claims_free_beds_only_and_survives_filters(self):
-        self.base.login()
+        self.login_and_play()
         self.c.beds = [dict(bed_id=i, room_name=str(i), device={'online': True},
                             claim={'state': state})
                        for i, state in ((10, 'mine'), (11, 'free'), (12, 'free'), (13, 'other'))]
@@ -72,7 +73,7 @@ class DesignTests(UiFixture):
         self.assertIsNone(self.base.tag('claim:13'))
 
     def test_alarm_highlight_survives_theme_switch_without_starting_audio(self):
-        self.base.login()
+        self.login_and_play()
         self.c._alerts([{'bed_id': 10, 'call': {'show': True, 'record_id': 9}}])
         t = self.window.tiles[7]
         self.assertTrue(t.property('alarm'))
@@ -85,8 +86,9 @@ class DesignTests(UiFixture):
         self.assertFalse(t.property('alarm'))
 
     def test_four_columns_fit_without_clipping_controls(self):
-        self.base.login()
+        self.login_and_play()
         self.c._claims([claim(id=8+i, claim_id=8+i, bed_id=11+i) for i in range(3)])
+        for tile in self.window.tiles.values(): tile.play_video()
         self.window.resize(1280, 720)
         self.window.column_buttons[4].click()
         self.settle()
@@ -97,8 +99,9 @@ class DesignTests(UiFixture):
                 self.assertLessEqual(control.mapTo(tile, control.rect().bottomRight()).x(), tile.width())
 
     def test_multibed_video_boxes_follow_sixteen_by_nine(self):
-        self.base.login()
+        self.login_and_play()
         self.c._claims([claim(id=8+i, claim_id=8+i, bed_id=11+i) for i in range(3)])
+        for tile in self.window.tiles.values(): tile.play_video()
         self.window.resize(1440, 820)
         self.window.column_buttons[2].click()
         self.settle()

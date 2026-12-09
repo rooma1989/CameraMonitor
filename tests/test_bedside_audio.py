@@ -63,7 +63,8 @@ class SingleListenerTests(UiFixture):
             def stop(self):pass
             def write_from(self,_):pass
         with patch('bedside_monitor.app.AudioOutput',Output):
-            self.base.login();self.c._claims([claim(),claim(id=8,claim_id=8,bed_id=11)])
+            self.login_and_play();self.c._claims([claim(),claim(id=8,claim_id=8,bed_id=11)])
+            self.window.open_alarm_bed(11)
             self.window.toggle_listen(7);APP.processEvents();self.assertTrue(self.window.tiles[7].want_audio)
             self.window.toggle_listen(8);APP.processEvents()
             self.assertFalse(self.window.tiles[7].want_audio);self.assertTrue(self.window.tiles[8].want_audio)
