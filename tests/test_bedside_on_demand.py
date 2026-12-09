@@ -70,6 +70,32 @@ class OnDemandPlaybackTests(unittest.TestCase):
         self.assertTrue(self.w.tiles[7].want_video)
         self.assertFalse(self.w.tiles[8].want_video)
 
+    def test_new_claim_checkbox_subscribes_without_opening_video(self):
+        self.c.beds.append(dict(bed_id=12, room_name='202', bed_name='1床',
+                                device={'online': True}, claim={'state': 'free'}))
+        self.c.beds_changed.emit(self.c.beds); APP.processEvents()
+        item = next(self.w.bed_list.item(i) for i in range(self.w.bed_list.count())
+                    if self.w.bed_list.item(i).data(Qt.ItemDataRole.UserRole)['bed_id'] == 12)
+        item.setCheckState(Qt.CheckState.Checked); APP.processEvents()
+        self.assertIsNotNone(self.base.tag('claim:12'))
+        self.base.complete('claim:12', claim(id=9, claim_id=9, bed_id=12)); APP.processEvents()
+        self.assertIn(9, self.w.tiles)
+        self.assertFalse(self.w.tiles[9].want_video)
+        self.assertIsNone(self.w.tiles[9].decoder)
+        self.assertTrue(self.w.tiles[9].isHidden())
+
+    def test_real_double_click_event_opens_only_the_clicked_owned_bed(self):
+        from PySide6.QtTest import QTest
+        item = self.w.bed_list.item(0)
+        point = self.w.bed_list.visualItemRect(item).center()
+        QTest.mouseClick(self.w.bed_list.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        self.assertFalse(any(tile.want_video for tile in self.w.tiles.values()))
+        QTest.mouseDClick(self.w.bed_list.viewport(), Qt.MouseButton.LeftButton, pos=point)
+        APP.processEvents()
+        self.assertTrue(self.w.tiles[7].want_video)
+        self.assertFalse(self.w.tiles[8].want_video)
+        self.assertIn('手动播放', self.w.tiles[7].source_label.text())
+
     def test_excluded_left_bed_alert_only_shows_alarm_and_never_opens_stream(self):
         self.w.sleep_auto_action.trigger()
         self.w.alarm_type_actions['alarmLeftBed'].trigger()
@@ -78,6 +104,49 @@ class OnDemandPlaybackTests(unittest.TestCase):
         self.assertTrue(self.w.tiles[7].property('alarm'))
         self.assertFalse(any(t.want_video for t in self.w.tiles.values()))
         self.assertFalse(self.w.empty.isHidden())
+
+    def test_mouse_menu_path_applies_alarm_type_filter(self):
+        from PySide6.QtTest import QTest
+        from PySide6.QtCore import QTimer
+        def use_menu(select):
+            errors = []
+            timer, watchdog = QTimer(self.w), QTimer(self.w)
+            timer.setSingleShot(True); watchdog.setSingleShot(True)
+            watchdog.timeout.connect(self.w.settings_menu.close)
+            def selecting():
+                try:
+                    self.assertTrue(self.w.settings_menu.isVisible())
+                    select()
+                except BaseException as failure:
+                    errors.append(failure); self.w.settings_menu.close()
+            timer.timeout.connect(selecting)
+            # InstantPopup executes a nested event loop during the press.
+            timer.start(0); watchdog.start(3000)
+            QTest.mouseClick(self.w.settings_button, Qt.MouseButton.LeftButton)
+            timer.stop(); watchdog.stop(); timer.deleteLater(); watchdog.deleteLater()
+            APP.processEvents()
+            if errors: raise errors[0]
+        use_menu(lambda: QTest.mouseClick(self.w.settings_menu, Qt.MouseButton.LeftButton,
+                 pos=self.w.settings_menu.actionGeometry(self.w.sleep_auto_action).center()))
+        self.assertTrue(self.w.attention.sleep_auto)
+        type_action = next(a for a in self.w.settings_menu.actions()
+                           if a.text() == '自动播放视频的床带报警类型')
+        def select_left_bed():
+            self.w.settings_menu.setActiveAction(type_action)
+            QTest.keyClick(self.w.settings_menu, Qt.Key.Key_Right)
+            submenu = type_action.menu()
+            self.assertTrue(submenu.isVisible())
+            action = self.w.alarm_type_actions['alarmLeftBed']
+            QTest.mouseClick(submenu, Qt.MouseButton.LeftButton,
+                             pos=submenu.actionGeometry(action).center())
+        use_menu(select_left_bed)
+        self.assertNotIn('alarmLeftBed', self.w.attention.types)
+        self.send(self.alarm())
+        self.assertFalse(self.w.tiles[7].want_video)
+        self.assertEqual(self.w.alarm_list.count(), 1)
+        use_menu(select_left_bed)
+        self.assertTrue(self.w.tiles[7].want_video)
+        self.assertIn('报警自动播放 · 离床', self.w.tiles[7].source_label.text())
 
     def test_selected_alarm_adds_video_without_hiding_manual_video_or_locking_layout(self):
         self.w.choose_columns(4)
@@ -222,6 +291,41 @@ class DecoderConnectionRecoveryTests(unittest.TestCase):
                 d.run()
         self.assertTrue(notices)
         self.assertTrue(all('private-' not in n for n in notices))
+
+    def test_retry_after_initial_connect_failure_decodes_a_real_frame(self):
+        import tempfile
+        import av
+        from bedside_monitor.video import BedsideDecoder
+        with tempfile.TemporaryDirectory() as folder:
+            path = folder + '/retry.mkv'
+            with av.open(path, 'w') as output:
+                stream = output.add_stream('libx264', rate=10)
+                stream.width = stream.height = 32; stream.pix_fmt = 'yuv420p'
+                frame = av.VideoFrame(32, 32, 'yuv420p')
+                for plane in frame.planes: plane.update(bytes([90]) * plane.buffer_size)
+                for packet in stream.encode(frame): output.mux(packet)
+                for packet in stream.encode(): output.mux(packet)
+            real_open = av.open
+            decoder = BedsideDecoder('rtsp://example.invalid/live', listen=True)
+            attempts, images, recovering = [], [], []
+            def opening(*args, **kwargs):
+                attempts.append(True)
+                if len(attempts) == 1: raise ConnectionRefusedError(61, 'test refusal')
+                if len(attempts) > 2:
+                    decoder.cancel.set()
+                    raise AssertionError('unexpected third attempt')
+                return real_open(path)
+            def ready(_message):
+                images.append(decoder.take_frame()); decoder.cancel.set()
+            decoder.ready.connect(ready); decoder.recovering.connect(recovering.append)
+            with patch('bedside_monitor.video.av.open', side_effect=opening), \
+                    patch.object(decoder.cancel, 'wait', return_value=False):
+                decoder.run()
+            self.assertEqual(len(attempts), 2)
+            self.assertTrue(recovering)
+            self.assertEqual(len(images), 1)
+            self.assertFalse(images[0].isNull())
+            self.assertEqual(images[0].width(), 32)
 
     def test_connection_refusal_explains_video_service_failure_without_secrets(self):
         from bedside_monitor.video import BedsideDecoder
