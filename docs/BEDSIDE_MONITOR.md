@@ -143,3 +143,13 @@ macOS 输出 `dist/Bedside Monitor.app`；Windows 输出独立 `BedsideMonitor.e
 - OTA 版本回执不等同于网络页面或 Mac 视频验收；Mac 黑屏仍不能标记为已解决。升级后从当前 Mac（192.168.1.111/en0）向设备发送无认证 RTSP OPTIONS，8554 返回 RTSP/1.0 200 OK；8080 说明页返回 HTTP/1.1 200 OK，证明当前本机可达视频服务，但未发送 PLAY 或据此宣称实际媒体播放通过。
 - 15:13:25 再次只读核验：设备持续在线且保持 1.54.80，任务仍成功；当前 Mac 的认领源 IP 为 192.168.1.111，设备授权修订已匹配、无授权错误，RTSP 尚无播放会话。该证据缩小排查范围，不能代替实际点击播放。
 - 文档同步建议：bedLittleScreen 的 docs/CHANGELOG.md 增补“1.54.80，固件 #64，设备 74 任务 #61 成功100%，已收到版本回执，真机点击交互待验收”。按单文件责任制，本任务只更新本文件，交由对应负责人整理固件变更记录。
+
+### Mac 黑屏诊断续报（2026-12-09，未发布客户端）
+
+- 用户明确暂停客户端发布，继续用已安装 0.1.10 定位现场黑屏。当前进程来自 /Applications/Bedside Monitor.app，反复显示重连；设备已是 1.54.80，授权修订匹配且无授权错误，但没有 PLAY 会话。
+- 同机独立 socket/RTSP OPTIONS 可达设备 192.168.1.63；同一安装包内的 libavformat.62.12.101 使用无认证 DESCRIBE 得到正常 401 挑战，证明视频服务和捆绑库能工作。诊断请求未发送认证信息或 PLAY，没有据 401 误判现有客户端密码错误。
+- 现场 macOS 26.5.1 的 info/debug 日志反复记录当前 BedsideMonitor 进程发往 8554 的 SYN 被 `tcp drop outgoing ... reason: NECP` 拦截；同一进程另有 `Got local network blocked notification ... bundle_id: (null)`，随后能反查 com.bedsidemonitor.desktop 并显示 preference allowed。问题已定位在本机进程网络授权／策略层，未到床旁屏摄像头采集。
+- 系统隐私与安全→本地网络中两条 Bedside Monitor 均已开启；客户端已含 NSLocalNetworkUsageDescription。尚未改动任何权限、VPN 或客户端安装文件。准备在用户确认后，仅刷新该应用现有本地网络权限并正常退出重开 0.1.10，再以真实出帧、设备播放状态和内核日志验证。当前还不能声称恢复。
+
+- 排除项：当前客户端 Info.plist 已含本地网络用途描述；两条 Bedside Monitor 权限均开启；已安装 0.1.10、旧 0.1.5 和 CameraMonitor 的 Mach-O UUID 不同，不是这三份主程序 UUID 相同的情况。未据 NECP 字样直接归因于 Clash 或改动 VPN。
+- 当前确认请求：仅将两条既有 Bedside Monitor 本地网络权限关闭再开启，并正常退出重开当前 0.1.10；会临时中断当前监护会话，正在等待用户确认。此操作不发布或替换客户端。权限对应用身份的跟踪参考 Apple TN3179：https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy 。
