@@ -211,7 +211,8 @@ class KeepPromptTests(unittest.TestCase):
         self.assertTrue(self.t8.want_video and self.t8.keep_bar.isHidden())
         self.assertIn(7, self.window.tiles)                       # 认领仍在
         self.assertEqual(self.t7.toggle.text(), '播放')
-        self.send(snapshot(10, event()))                         # 下次报警自动恢复画面
+        self.window.call_auto_action.trigger()
+        self.send(snapshot(10, event()))                         # 已开启呼叫自动放大，下次呼叫恢复画面
         self.assertTrue(self.t7.want_video)
 
     def test_real_timer_drives_countdown(self):
@@ -242,6 +243,7 @@ class KeepPromptTests(unittest.TestCase):
         self.assertTrue(self.t8.keep_bar.isHidden())
 
     def test_alarm_resumes_stopped_video(self):
+        self.window.call_auto_action.trigger()
         self.t7.toggle_video(); self.assertFalse(self.t7.want_video)
         self.send(snapshot(10, event()))
         self.assertTrue(self.t7.want_video)

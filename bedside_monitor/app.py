@@ -1575,8 +1575,10 @@ class BedsideWindow(QMainWindow):
         self.alert_keys = keys
         for tile in self.tiles.values():
             bid = int(tile.claim['bed_id'])
-            if bid in alarming_beds and not tile.property('alarm') and not tile.want_video:
-                tile.toggle_video()   # 新报警到来：画面已停止的床自动恢复播放
+            if (bid in alarming_beds and not tile.property('alarm') and not tile.want_video
+                    and self.attention.latest({bid: snapshots.get(bid, {})}, {bid}) is not None):
+                # 自动恢复播放与自动放大共用开关和类型过滤，报警提示仍独立保留。
+                tile.toggle_video()
             tile.set_alarm(bid in alarming_beds, alarming_beds.get(bid, ''))
         self.update_attention()
 

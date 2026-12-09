@@ -263,6 +263,107 @@ class WindowAttentionTests(unittest.TestCase):
         self.assertTrue(w.tiles[8].want_audio); self.assertFalse(w.tiles[7].want_audio)
 
 
+class AlarmVideoPreferenceTests(unittest.TestCase):
+    """报警可以继续提示，但自动打开视频必须遵守本机偏好。"""
+    cleanup = WindowAttentionTests.cleanup
+    send = WindowAttentionTests.send
+    playable = WindowAttentionTests.playable
+
+    def setUp(self):
+        WindowAttentionTests.setUp(self)
+        self.playable()
+        self.send(snapshot(10), snapshot(11))
+        for tile in self.window.tiles.values():
+            tile.cancel_keep_prompt()
+            tile.stop_video()
+
+    def bed_band(self, bed_id=10, alarm_type='alarmLeftBed', identity=20):
+        return dict(bed_id=bed_id, call=dict(show=False),
+                    bed_band=dict(show=True, alarm_id=identity, alarm_short_name=ALARM_TYPES[alarm_type]),
+                    focus_events=[event('bed_band', identity, identity * 100, alarm_type)])
+
+    def test_master_off_keeps_left_bed_video_stopped_even_with_call_auto_on(self):
+        w = self.window
+        w.call_auto_action.trigger()
+        self.send(self.bed_band())
+        self.assertFalse(w.tiles[7].want_video)
+        self.assertIsNone(w.focus_bed)
+        self.assertTrue(w.tiles[7].property('alarm'))
+        self.assertEqual(w.alarm_list.count(), 1)
+
+    def test_unchecked_left_bed_does_not_open_video_with_master_on(self):
+        w = self.window
+        w.sleep_auto_action.trigger()
+        w.alarm_type_actions['alarmLeftBed'].trigger()
+        self.send(self.bed_band())
+        self.assertFalse(w.tiles[7].want_video)
+        self.assertIsNone(w.focus_bed)
+        self.assertTrue(w.tiles[7].property('alarm'))
+        self.assertEqual(w.alarm_list.count(), 1)
+
+    def test_empty_type_selection_keeps_left_bed_video_stopped(self):
+        w = self.window
+        for action in w.alarm_type_actions.values():
+            action.trigger()
+        self.assertFalse(w.sleep_auto_action.isChecked())
+        self.send(self.bed_band())
+        self.assertFalse(w.tiles[7].want_video)
+        self.assertIsNone(w.focus_bed)
+
+    def test_each_unchecked_bed_band_type_keeps_video_stopped(self):
+        w = self.window
+        w.sleep_auto_action.trigger()
+        for alarm_type in ALARM_TYPES:
+            with self.subTest(alarm_type=alarm_type):
+                self.send(snapshot(10))
+                w.tiles[7].cancel_keep_prompt()
+                w.tiles[7].stop_video()
+                w.alarm_type_actions[alarm_type].trigger()
+                self.send(self.bed_band(alarm_type=alarm_type))
+                self.assertFalse(w.tiles[7].want_video)
+                self.assertIsNone(w.focus_bed)
+                w.alarm_type_actions[alarm_type].trigger()
+
+    def test_selected_type_opens_video_and_focuses(self):
+        w = self.window
+        w.sleep_auto_action.trigger()
+        self.send(self.bed_band())
+        self.assertTrue(w.tiles[7].want_video)
+        self.assertEqual(w.focus_bed, 10)
+
+    def test_selected_other_bed_does_not_open_excluded_left_bed(self):
+        w = self.window
+        w.sleep_auto_action.trigger()
+        w.alarm_type_actions['alarmLeftBed'].trigger()
+        self.send(self.bed_band(), self.bed_band(11, 'alarmSitup', 21))
+        self.assertFalse(w.tiles[7].want_video)
+        self.assertTrue(w.tiles[8].want_video)
+        self.assertEqual(w.focus_bed, 11)
+        self.assertEqual(w.alarm_list.count(), 2)
+
+    def test_manual_view_still_opens_excluded_alarm(self):
+        self.send(self.bed_band())
+        self.window.open_alarm_bed(10)
+        self.assertTrue(self.window.tiles[7].want_video)
+
+    def test_legacy_alarm_without_focus_information_does_not_open_video(self):
+        w = self.window
+        w.sleep_auto_action.trigger()
+        row = self.bed_band()
+        row.pop('focus_events')
+        self.send(row)
+        self.assertFalse(w.tiles[7].want_video)
+        self.assertTrue(w.tiles[7].property('alarm'))
+        self.assertEqual(w.alarm_list.count(), 1)
+
+    def test_call_auto_opens_stopped_video(self):
+        w = self.window
+        w.call_auto_action.trigger()
+        self.send(snapshot(10, event()))
+        self.assertTrue(w.tiles[7].want_video)
+        self.assertEqual(w.focus_bed, 10)
+
+
 class AttentionLinkageTests(unittest.TestCase):
     """床带报警总开关与报警类型联动。"""
     setUp = WindowAttentionTests.setUp
